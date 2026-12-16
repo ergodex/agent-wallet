@@ -1,0 +1,28 @@
+# An example: HTTPS in front of `ergodex-agent-wallet serve-http` with Caddy. Change the host name to
+# yours; the wallet itself listens on the loopback address only.
+#
+# The AI app's MCP client is then configured with
+#   url:     https://wallet.example.com/mcp
+#   header:  Authorization: Bearer <the content of your token file>
+# The token is checked by the wallet itself, in constant time. Caddy only turns away requests without
+# a bearer of plausible length, caps the body and forwards to the loopback port. Caddy's access log
+# leaves the Authorization header out by default; do not turn on log_credentials.
+wallet.example.com {
+	@mcp path /mcp
+	handle @mcp {
+		@noBearer not header_regexp Authorization ^Bearer\s+\S{32,}$
+		respond @noBearer 401
+		request_body {
+			max_size 512KB
+		}
+		reverse_proxy 127.0.0.1:4620 {
+			# A signature with its checks takes a few seconds; a build can wait on the endpoint up to 45 s.
+			transport http {
+				response_header_timeout 90s
+			}
+		}
+	}
+	handle {
+		respond 404
+	}
+}

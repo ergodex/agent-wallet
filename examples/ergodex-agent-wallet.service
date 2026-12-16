@@ -1,0 +1,82 @@
+# An example systemd unit: the agent wallet behind MCP over HTTP, under an OS user of its own.
+# Nothing installs this for you; change the user name and the paths to yours.
+#
+# Why a user of its own: an AI app reaches this service only through HTTP and a bearer token. The
+# keystore, its password, the sealed limits, the day's ledger and the STOP file live under this user,
+# where the app cannot read or edit them. An app with a shell under the user that holds the key could
+# go round every limit in code.
+#
+# One way to set it up (as root):
+#   npm install -g ergodex-agent-wallet
+#   useradd --system --no-create-home --home-dir /var/lib/agent-wallet --shell /usr/sbin/nologin agent-wallet
+#   install -d -m 0700 /etc/agent-wallet
+#   umask 077; openssl rand -base64 36 > /etc/agent-wallet/wallet-password
+#   umask 077; openssl rand -hex 32 > /etc/agent-wallet/http-token
+#   # The wallet, made as the service user with the password as a credential; prints only the address:
+#   systemd-run --wait --pipe --uid=agent-wallet --gid=agent-wallet \
+#     -p StateDirectory=agent-wallet -p StateDirectoryMode=0700 \
+#     -p LoadCredential=wallet-password:/etc/agent-wallet/wallet-password \
+#     /usr/local/bin/ergodex-agent-wallet wallet create --dir /var/lib/agent-wallet/wallet --owner <your own address>
+#   # The 24 words, once, on your own screen: the same command with --pty instead of --pipe and
+#   # `wallet export --dir /var/lib/agent-wallet/wallet` (it asks for the password).
+#   cp ergodex-agent-wallet.service /etc/systemd/system/ && systemctl daemon-reload
+#   systemctl enable --now ergodex-agent-wallet     # dry run until the drop-in below exists
+#
+# Live, when you are ready: /etc/systemd/system/ergodex-agent-wallet.service.d/live.conf with
+#   [Service]
+#   Environment=ERGODEX_AGENT_MODE=live
+# Emergency stop without a restart: touch /var/lib/agent-wallet/wallet/STOP (as root or the user).
+# The owner's other commands (resume, policy-set, export, sweep) run as the service user: wallet-admin.sh
+# next to this file shows one way.
+#
+# The command's path is the one `command -v ergodex-agent-wallet` prints; systemd needs it in full.
+[Unit]
+Description=ErgoDEX agent wallet: MCP over HTTP on the loopback address
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=agent-wallet
+Group=agent-wallet
+StateDirectory=agent-wallet
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/agent-wallet
+# Read by systemd, handed to the process as private copies in $CREDENTIALS_DIRECTORY.
+LoadCredential=wallet-password:/etc/agent-wallet/wallet-password
+LoadCredential=http-token:/etc/agent-wallet/http-token
+Environment=ERGODEX_AGENT_WALLET=/var/lib/agent-wallet/wallet
+Environment=ERGODEX_AGENT_MODE=dry-run
+ExecStart=/usr/local/bin/ergodex-agent-wallet serve-http --port 4620
+Restart=on-failure
+RestartSec=10
+UMask=0077
+# Opening the keystore takes 128 MiB for a moment (scrypt); the rest is Node and the WASM signer.
+MemoryMax=512M
+MemorySwapMax=0
+TasksMax=64
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectProc=invisible
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+RestrictNamespaces=true
+RestrictSUIDSGID=true
+RestrictRealtime=true
+LockPersonality=true
+RemoveIPC=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+# V8's JIT and WebAssembly need memory that is written and then executed: no MemoryDenyWriteExecute.
+
+[Install]
+WantedBy=multi-user.target

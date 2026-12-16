@@ -1,0 +1,439 @@
+# ErgoDEX agent wallet
+
+Give an AI agent its own small wallet on [ErgoDEX](https://ergodex.io), the DEX on the
+[Ergo](https://ergoplatform.org) blockchain. You put in a little ERG and set limits. The agent
+trades inside them: swaps, limit orders, DCA plans, stops, liquidity. It cannot raise a limit, and it
+has no tool that pays an address of its choosing.
+
+- **Its own key, your limits.** The wallet signs by itself, so the agent can work while you sleep.
+  Every limit is checked in code, outside the model: a prompt cannot talk its way past one.
+- **It checks every transaction itself** before it signs: what leaves the wallet, where it goes, and
+  the price against the pool the transaction spends.
+- **Dry run by default.** It builds and checks, and signs nothing, until you turn live mode on.
+- **Works with any MCP client**: Claude Desktop, Claude Code, Grok Build and others over stdio, or
+  over HTTP with a token for apps that take a URL.
+- **Small and readable.** One dependency (the Ergo signer, pinned). No telemetry.
+
+This is a hot wallet: its key sits on your machine so that it can sign without you. Fund it with
+what you can afford to lose, and read [the safety model](#the-safety-model) first.
+
+## How it works
+
+```
+AI app  --MCP-->  agent wallet (your machine)  --HTTPS-->  mcp.ergodex.io
+                  checks, limits, signature               reads the market, builds
+                  key and limits on disk                  unsigned transactions
+```
+
+The hosted ErgoDEX MCP at `https://mcp.ergodex.io` reads the market and builds unsigned
+transactions. It never sees a key. The wallet on your machine asks it for a transaction, reads that
+transaction itself, applies your limits, and only then signs and sends it. Balances and a second
+look at the chain come from the public [ErgoScan API](https://api.ergoscan.me/docs).
+
+## Start in 60 seconds
+
+You need [Node.js](https://nodejs.org) 24 or 26 (22 works too) on Linux or macOS. On Windows, use
+WSL.
+
+**1. Install**
+
+```bash
+npm install -g ergodex-agent-wallet
+```
+
+Or from the source, when you want to read what you run:
+
+```bash
+git clone https://github.com/ergodex/agent-wallet
+cd agent-wallet
+npm ci
+npm install -g .
+```
+
+**2. Create the wallet and set limits**
+
+```bash
+umask 077
+openssl rand -base64 32 > ~/.ergodex-agent-wallet.pass
+
+ERGODEX_WALLET_PASSWORD_FILE=~/.ergodex-agent-wallet.pass \
+  ergodex-agent-wallet wallet create \
+  --owner <your own Ergo address> \
+  --max-erg-per-tx 1 --max-erg-per-day 5
+```
+
+It prints one line: the new wallet's address. The key is stored encrypted in
+`~/.ergodex-agent-wallet`, and the limits are sealed into the same file. `--owner` is the only
+address the wallet can ever be emptied to, and it cannot be changed later.
+
+Now write down the 24 words, before any ERG goes in. The command asks for the keystore password:
+paste the content of the password file.
+
+```bash
+ergodex-agent-wallet wallet export
+```
+
+**3. Fund it** with a little ERG from your own wallet: a few ERG is plenty to try it. Each
+transaction costs about 0.002 ERG in network fees.
+
+**4. Connect your AI app**
+
+Claude Desktop (`claude_desktop_config.json`), Grok Build (`mcp.json`) and most other clients:
+
+```json
+{
+  "mcpServers": {
+    "ergodex-wallet": {
+      "command": "ergodex-agent-wallet",
+      "args": ["stdio"]
+    }
+  }
+}
+```
+
+Claude Code:
+
+```bash
+claude mcp add ergodex-wallet -- ergodex-agent-wallet stdio
+```
+
+If the app cannot find the command, give it the full path that `command -v ergodex-agent-wallet`
+prints.
+
+**5. Try it in dry run.** Ask the agent:
+
+- What is my wallet's status and what are my limits?
+- Swap 0.5 ERG to SigUSD.
+- Make a DCA plan: 0.8 ERG into RSN, in 4 parts, one every hour.
+
+In dry run each action is built and checked, and the answer says what it would do. Nothing is
+signed.
+
+**6. Go live** when you are ready. Add two settings to the app's config:
+
+```json
+"env": {
+  "ERGODEX_AGENT_MODE": "live",
+  "ERGODEX_WALLET_PASSWORD_FILE": "/home/you/.ergodex-agent-wallet.pass"
+}
+```
+
+From now on the wallet signs what passes its checks and your limits. Read the next section before
+you do this with an app that has a shell on your machine.
+
+## The safety model
+
+### What it checks before every signature
+
+1. **The emergency stop is off.** It is read before the action, again after the network checks, and
+   once more inside the signer.
+2. **The action and the tokens are allowed.** Only the action kinds you allowed, and only tokens on
+   your allowlist (the ErgoDEX verified list by default, plus ids you add).
+3. **Every input is the box it names.** An Ergo box id is the hash of the box's content. The wallet
+   hashes each input and data input again and refuses a transaction that describes a box falsely.
+4. **The wallet's net change is what was asked.** It gives at most the amount and the declared
+   fees, gets at least the quoted minimum, and loses no other token. A swap's outputs may go only to
+   the wallet, the network fee, the pools of the route and the protocol fee receiver those pools
+   name.
+5. **An order is the pinned contract.** A limit order, stop, smart order or DCA plan must stand
+   under the known order contract with this wallet as owner and payout, the exact price, amount and
+   expiry asked for, and only the known executors.
+6. **The price is recomputed.** For a swap on a constant-product pool the wallet reads the pool box
+   that the transaction itself spends and computes x * y = k with the pool's fee. A quote further
+   under that than your slippage cap is refused. A route through a venue it cannot price this way is
+   refused unless you allowed it.
+7. **Your limits hold.** ERG per transaction, ERG per 24 hours, transactions per 24 hours, slippage,
+   price impact, the DCA price cap. The day's count is written to disk before the signature, so a
+   crash counts against the day, never for it.
+8. **The limits are still the ones you sealed.** The policy file is checked against the seal in the
+   keystore before each signature. A changed limit breaks the seal and nothing is signed.
+9. **The signed transaction is the checked one.** After signing, every input's proof is verified and
+   the outputs are compared with the ones that were checked.
+
+A refusal is an answer to the agent with its reason. Nothing is signed.
+
+### What it can never do
+
+- **Pay an address the agent chooses.** There is no send tool. The only way out is `wallet sweep`,
+  run by you at a terminal, to the owner address fixed at creation.
+- **Change a limit.** No MCP tool writes the policy. Limits change only with `wallet policy-set`, at a
+  terminal, with the keystore password and a typed confirmation.
+- **Show the key or the 24 words to the agent.** They never appear in an answer, a log line or an
+  error. `wallet export` works only at a terminal.
+- **Sign in dry run**, or while the stop is on, or with a keystore whose seal is broken.
+- **Call the endpoint's raw build or submit tools** on the agent's behalf. The agent gets the read
+  tools and the wallet's own checked actions, nothing else.
+
+### What it cannot protect you from
+
+- **A bad trade inside your limits.** The wallet cannot know what a token is worth. A thin pool, a
+  pushed price or a poor decision by the model can lose money, up to your limits. Keep them small.
+- **A wrong price for a token it sells.** Limits are counted in ERG. When the wallet gives a token,
+  its value in ERG comes from the ErgoDEX endpoint's quote. The pool price check does not depend on
+  that quote, but the ERG count of a token sale does.
+- **An unfair order price.** A swap's price is recomputed from the pool. An order is different: the
+  floor of a stop, a smart order or a DCA plan comes from the endpoint's quote, and ErgoDEX's
+  executor fills it. The wallet checks that the order is the pinned contract with exactly those terms
+  and only the known executors. It does not check that the terms are a fair price.
+- **A stolen or shared machine.** In live mode the keystore and its password are both on the
+  machine. Whoever can read your files, or run commands as your user, owns the wallet. This includes
+  an AI app with a shell: Claude Code and similar tools can read the password file and the
+  keystore, so no limit in code holds against them. With such an app, stay in dry run, or run the
+  wallet under a separate OS user and connect over HTTP (see [HTTP mode](#http-mode)).
+- **A lost keystore without the 24 words.** There is no recovery besides the words.
+- **ErgoPay links.** An action called with `ergopay: true` returns a link for a person to approve in
+  a mobile wallet. That is a signature by you, in your own wallet, outside these limits. Read the
+  transaction in the wallet before you approve it.
+- **Dust.** Anyone can send boxes and tokens to the wallet's address. With 500 boxes or more, or more
+  than 100 different tokens, `wallet sweep` refuses. The funds are safe: restore the 24 words in a
+  regular wallet and move them there.
+
+Run one server per wallet. Two processes on the same wallet directory do not lock the day's count
+against each other.
+
+## Limits
+
+Set at creation, changed with `wallet policy-set`. Defaults in the last column.
+
+| Flag | Meaning | Default |
+| --- | --- | --- |
+| `--owner` | The address `wallet sweep` pays. Creation only | none |
+| `--max-erg-per-tx` | Most ERG one transaction may take out of the wallet, tokens valued in ERG | 1 |
+| `--max-erg-per-day` | Most ERG in any 24 hours | 5 |
+| `--max-tx-per-day` | Most transactions in any 24 hours | 20 |
+| `--max-slippage-bps` | Highest slippage the agent may ask for (100 = 1 %) | 100 |
+| `--max-price-impact-bps` | Highest price impact of a swap | 300 |
+| `--max-dca-cap-bps` | Loosest price cap of a DCA plan | 2500 |
+| `--actions` | Allowed kinds: `swap,limit,cancel,dca,stop,smart,pool` | all |
+| `--verified` | Allow the ErgoDEX verified token list: `yes` or `no` | yes |
+| `--tokens` | More tokens: `<id>:<decimals>,...` | none |
+| `--pools` | When set, a swap may spend only these pools (by pool id) | any |
+| `--unchecked-venues` | A route leg the wallet cannot price from a pool box: `refuse` or `allow` | refuse |
+| `--endpoint` | The MCP endpoint that builds transactions | `https://mcp.ergodex.io` |
+| `--ergoscan` | The ErgoScan API | `https://api.ergoscan.me` |
+
+To change limits:
+
+```bash
+ergodex-agent-wallet wallet policy-set --max-erg-per-tx 2 --max-erg-per-day 10
+```
+
+It shows the old and new limits, asks for the keystore password (paste the content of your password
+file) and for the new fingerprint typed back. Restart the AI app's connection afterwards.
+
+`ergodex-agent-wallet wallet policy` shows the limits. `ergodex-agent-wallet wallet check` verifies
+the files, the password and the seal.
+
+## Stop and sweep
+
+**Stop** at once, from any shell:
+
+```bash
+ergodex-agent-wallet stop
+```
+
+Every action is refused while the file `STOP` exists in the wallet directory. Creating that file by
+hand does the same. Open orders stay on chain: cancel them with the agent after you resume, or sweep.
+
+**Resume** asks you at a terminal to type `RESUME`:
+
+```bash
+ergodex-agent-wallet resume
+```
+
+**Sweep** everything back to the owner address:
+
+```bash
+ergodex-agent-wallet wallet sweep
+```
+
+It needs a terminal, shows what it will move, asks for a typed confirmation and the password, and
+sends one transaction with all ERG and tokens to the `--owner` address. It reads the wallet's boxes
+from ErgoScan, so it works when the ErgoDEX endpoint is down. Funds locked in open orders or
+liquidity positions are not in the wallet's boxes: cancel or withdraw those first. A wallet created
+without `--owner` cannot be swept by this command; restore its 24 words in a regular wallet instead.
+
+## Back up the 24 words
+
+```bash
+ergodex-agent-wallet wallet export
+```
+
+It works only at a terminal, asks you to type `EXPORT` and the password, and prints 24 numbered
+words. Write them on paper. They are a standard BIP39 phrase with the EIP-3 path
+`m/44'/429'/0'/0/0` and no passphrase: any Ergo wallet that follows EIP-3 restores the same first
+address from them. Clear the terminal's scrollback afterwards.
+
+To move an existing phrase into an agent wallet, `wallet import` asks for it at the terminal. It is
+never read from the command line.
+
+Back up the words, not the files: the keystore is useless without its password.
+
+## HTTP mode
+
+For an AI app on another machine, an app that only takes a URL, or an app with a shell on your
+machine that you want to keep away from the key.
+
+```bash
+umask 077
+openssl rand -hex 32 > ~/.ergodex-agent-wallet.token
+
+ERGODEX_AGENT_HTTP_TOKEN_FILE=~/.ergodex-agent-wallet.token \
+  ergodex-agent-wallet serve-http
+```
+
+It listens on `127.0.0.1:4620`, path `/mcp`, and speaks MCP Streamable HTTP without sessions. Every
+request must carry `Authorization: Bearer <token>`; the token is compared in constant time. It
+refuses to listen on anything but a loopback address.
+
+It takes 120 requests a minute, one tool call at a time. An app on the same machine connects to
+`http://127.0.0.1:4620/mcp`. Claude Code, for example:
+
+```bash
+claude mcp add --transport http ergodex-wallet http://127.0.0.1:4620/mcp \
+  --header "Authorization: Bearer $(cat ~/.ergodex-agent-wallet.token)"
+```
+
+For an app elsewhere, put an HTTPS reverse proxy in front and give the app the proxy's URL and the
+same header. [`examples/Caddyfile`](examples/Caddyfile) is a working start. The app must be able to
+send an `Authorization` header; the wallet takes the token nowhere else.
+
+HTTP alone does not hide the key from an app that runs as your user: it can still read your files.
+For the limits to really hold against such an app, run the server under an OS user of its own, so
+the app can reach the wallet only through the token.
+[`examples/ergodex-agent-wallet.service`](examples/ergodex-agent-wallet.service) is a systemd unit
+that does this, with the password and the token as systemd credentials, and
+[`examples/wallet-admin.sh`](examples/wallet-admin.sh) runs the owner's commands as that user. Both
+are examples to adapt, not installers.
+
+Whoever holds the token can trade inside your limits. Treat it like a password.
+
+## What the agent sees
+
+| Tool | What it does |
+| --- | --- |
+| `agent_status` | The wallet, the mode, the limits and what is left of them today |
+| `wallet_balance` | ERG and tokens, confirmed and pending, read from ErgoScan |
+| `wallet_ledger` | What this agent signed, and the wallet's last transactions on chain |
+| `swap` | Market swap through Smart Route, one transaction |
+| `limit_order` | A limit order at a price or better |
+| `stop_order` | A stop, or an OCO with a take profit |
+| `smart_order` | A large swap filled venue by venue with a guaranteed minimum |
+| `dca_plan` | An amount sold in equal parts on a schedule |
+| `cancel_order` | Cancel one of the wallet's open orders |
+| `pool_create` | Open a Full range pool |
+| `pool_deposit`, `pool_redeem` | Add or withdraw Full range liquidity |
+| `v3_position` | Open a Concentrated (V3) liquidity position |
+
+Plus the read tools of the ErgoDEX endpoint as they are: quotes, pools, tokens, orders, prices,
+transaction status. The same tools work from a shell:
+
+```bash
+ergodex-agent-wallet tools
+ergodex-agent-wallet call agent_status
+ergodex-agent-wallet call swap '{"sell":"ERG","buy":"03faf2cb329f2e90d6d23b58d91bbb6c046aa143261cc21f52fbe2824bfcbf04","amount":"500000000"}'
+```
+
+Amounts are raw integers as strings: the amount times 10 to the token's decimals. ERG has 9.
+
+## Telegram link (optional, off by default)
+
+The wallet can tell its owner's Telegram chat about every action and take a `/stop` from there. This
+is off unless `ERGODEX_AGENT_LINK` names a directory, and it works only on a machine that also runs
+a Telegram bot sharing that directory with the wallet. The ErgoDEX Telegram bot is such a program, and it is
+not part of this package, so on your own machine there is nothing to link to today. Without the
+setting the `link_telegram` tool is not offered, no file is written, and the `telegram` commands say
+that the link is off. The stop file and `ergodex-agent-wallet stop` work without it. With the link
+on, `ERGODEX_AGENT_TELEGRAM_BOT` names the bot the owner's link opens.
+
+## Settings
+
+The wallet reads these from the environment. Limits are not here on purpose: they live in the sealed
+policy.
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `ERGODEX_AGENT_WALLET` | `~/.ergodex-agent-wallet` | The wallet directory |
+| `ERGODEX_AGENT_MODE` | `dry-run` | `live` lets the key sign |
+| `ERGODEX_WALLET_PASSWORD_FILE` | none | The keystore password, a file only you can read. Needed in live mode |
+| `ERGODEX_AGENT_HTTP_TOKEN_FILE` | none | The bearer token for `serve-http`, a file only you can read, 32 characters or more |
+| `ERGODEX_AGENT_HTTP_PORT` | `4620` | The port of `serve-http` |
+| `ERGODEX_MCP_AUTH` | none | `user:password` for an endpoint behind HTTP Basic auth. The hosted endpoint needs none |
+| `ERGODEX_AGENT_LINK` | none | The Telegram link directory (see above) |
+| `ERGODEX_AGENT_SIGNER` | `key` | `node` or `none`: see below |
+
+Files that hold a secret must be yours alone (`chmod 600`). The wallet refuses a keystore, password
+or token file that others can read, and a wallet directory that others can write. The password is
+also taken from `ERGODEX_WALLET_PASSWORD` when no file is set; a file is safer, because an
+environment variable ends up in app config files and process listings.
+
+The wallet directory holds `keystore.json` (the encrypted key and the seal), `policy.json` (your
+limits), `ledger.json` (the last 24 hours), `history.jsonl` (every transaction it signed) and, when
+stopped, `STOP`.
+
+**Other signers.** `ERGODEX_AGENT_SIGNER=node` signs with your own Ergo node's wallet instead of a
+key held here; `none` signs nothing and leaves checked unsigned transactions for you. Both take
+their address and limits from `ERGODEX_AGENT_*` variables and an approval typed at a terminal. Run
+`ergodex-agent-wallet help` and see `src/config.ts`.
+
+## How the key is kept
+
+- 24 words from the system's random source (BIP39), derived by EIP-3.
+- The keystore holds the entropy encrypted with AES-256-GCM. The key comes from your password by
+  scrypt (N = 2^17, about 128 MiB and half a second per unlock). The password must have 12
+  characters or more.
+- The wallet's address, the derivation path and the fingerprint of your limits are bound into the
+  encryption. None of them can be edited without the password.
+- The keystore is opened for one signature at a time and the key bytes are zeroed afterwards.
+- Signing is done by [ergo-lib](https://www.npmjs.com/package/ergo-lib-wasm-nodejs), the same
+  interpreter the Ergo node runs, pinned to an exact version.
+
+## Privacy
+
+The wallet talks to the ErgoDEX endpoint and to ErgoScan, and to nothing else. Both see the wallet's
+address and your IP address, as any wallet's servers do. There is no telemetry. The log goes to
+stderr: a line for each signed transaction, error or fallback, never a secret.
+
+## Upgrade
+
+```bash
+npm install -g ergodex-agent-wallet@latest
+ergodex-agent-wallet version
+```
+
+Then restart the AI app's connection. The wallet directory is not touched by an upgrade, and the
+keystore format is versioned. Read [`CHANGELOG.md`](CHANGELOG.md) before a new version signs for
+you: a release that changes a check says so there. To stay on a version you have reviewed, install
+it by number, for example `ergodex-agent-wallet@0.1.0`.
+
+## Develop
+
+```bash
+git clone https://github.com/ergodex/agent-wallet
+cd agent-wallet
+npm ci
+npm test
+```
+
+`npm test` compiles the TypeScript sources and runs the tests on the compiled JavaScript: the
+keystore, signing with throwaway keys, every check and refusal, the limits, the HTTP server and the
+command. No test needs the network and none can spend: no key in the tests has ever been funded.
+
+`npm run build` writes the package to `dist/`. An end-to-end run of the built package against the
+live endpoint, in dry run with a throwaway wallet:
+
+```bash
+npm ci --ignore-scripts --prefix e2e
+ERGODEX_E2E_URL=https://mcp.ergodex.io npm run e2e
+```
+
+The checks under [`src/shared`](src/shared) are the ones the ErgoDEX application runs before a person
+signs; that folder's README says where each file comes from.
+
+## Security
+
+Found a way to make it sign what it should not? See [`SECURITY.md`](SECURITY.md).
+
+## License
+
+[MIT](LICENSE)

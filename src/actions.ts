@@ -1,0 +1,855 @@
+/**
+ * The actions an agent may take with the wallet. Each one asks the remote ErgoDEX tools for an unsigned
+ * transaction, then, in this process and outside the model:
+ *   1. reads the transaction itself before a signature (shared/sign-check-*.ts): every input is the
+ *      box it names, an order is the pinned order contract with the terms asked for and the known
+ *      executors, a new pool stands under the pinned pool contract, and the wallet's net change is at
+ *      most what was asked plus the fees;
+ *   2. applies the owner's limits (config.ts): allowed actions and tokens, slippage and price impact,
+ *      ERG per transaction and per 24 hours, transactions per 24 hours;
+ *   3. only then, in live mode, hands it to the signer and relays the signed transaction.
+ * In dry-run mode (the default) step 3 never happens. A refusal is the action's answer; nothing is signed.
+ *
+ * With the agent's own key (signer "key", wallet/keysigner.ts) step 1 also proves every input box by its
+ * hash and, for a swap, reads each constant-product leg's price from the pool box the transaction spends
+ * (wallet/checks.ts); step 3 relays through the ErgoDEX endpoint and, when that fails, through ErgoScan.
+ *
+ * What this cannot judge is the market price itself: a quote comes from the remote endpoint, and a pool
+ * can be thin or pushed. The limits (and the price impact cap) bound what one transaction and one day
+ * can cost whatever the quote says.
+ */
+import { mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { addressTree, checkSignature, ERG_ID, orderSignErg, swapErgExtra } from "./shared/sign-check-model.ts";
+import { cancelRule, checkFlows, clCreateRule, cpCreateRule, cpDepositRule, cpMintRule, cpRedeemRule, MINER_FEE_TREE, type RuleOf } from "./shared/sign-check-ops.ts";
+import { LIMIT_EXECUTORS, limitExpiryBlocks, OUR_EXECUTORS, priceRatio, v3OrderRule } from "./shared/sign-check-orders.ts";
+import { DCA3_FLOOR_INTERVAL_BLOCKS, graceBlocks } from "./shared/dca.ts";
+import { CP_RENT_FLOOR_NANO } from "./shared/pool-floor.ts";
+import { nanoText, policyApproved, policyHash, publicConfig, stopRefusal, type ActionKind, type AgentConfig } from "./config.ts";
+import type { History, Ledger } from "./ledger.ts";
+import { CODE_LENGTH, createOffer, LINK, type EventBody, type EventRow, type SignedTx } from "./link.ts";
+import { RemoteRefusal, type Remote } from "./remote.ts";
+import { assertOwnIds, checkSwapPrice, CheckRefusal } from "./wallet/checks.ts";
+import type { ErgoScan } from "./wallet/ergoscan.ts";
+
+/** The owner's limits or the transaction check stopped the action: nothing was signed. */
+export class PolicyRefusal extends Error {}
+
+export interface ActionContext {
+  config: AgentConfig;
+  remote: Remote;
+  ledger: Ledger;
+  /** Signs an unsigned transaction with the owner's signer; returns the signed JSON text. `prepared`: what `prepare` returned. */
+  sign: (unsigned: unknown, prepared?: unknown) => Promise<string>;
+  /** The key signer's last checks before a signature (signing context, the soft check on ErgoScan); throws a refusal. */
+  prepare?: (unsigned: unknown) => Promise<unknown>;
+  /** ErgoScan: the wallet's balance and history, the second relay and status (wallet/ergoscan.ts). */
+  scan?: ErgoScan | null;
+  /** Every transaction signed, kept for good (wallet_ledger). */
+  history?: History;
+  /** Takes secrets out of a text before it leaves the process (the key signer's password, a phrase). */
+  redact?: (text: string) => string;
+  log?: (line: Record<string, unknown>) => void;
+  /** Tells the owner's Telegram chat (link.ts, optional); absent without a link directory. Never throws. */
+  notify?: (body: EventBody) => void;
+  /** Every transaction signed inside one tool call, as it happens (server.ts collects them for `notify`). */
+  onSigned?: (tx: SignedTx) => void;
+}
+
+export interface ActionTool {
+  name: string;
+  title: string;
+  kind: ActionKind | "status";
+  /** A status tool that still leaves something behind (a link code): not read-only in the tool list. */
+  writes?: true;
+  description: string;
+  inputSchema: Record<string, unknown>;
+  run: (args: Record<string, unknown>, ctx: ActionContext) => Promise<unknown>;
+}
+
+type Args = Record<string, unknown>;
+const HEX64 = /^[0-9a-f]{64}$/;
+const SWAP_MINER_FEE = 2_000_000n;
+const ORDER_MINER_FEE = 2_000_000n;
+/**
+ * The shortest interval a DCA plan can have at all (shared/dca.ts, the executor's floor). The
+ * endpoint's own minimum for a new plan may be higher (an hour by default) and it refuses less.
+ */
+const DCA_MIN_INTERVAL_BLOCKS = DCA3_FLOOR_INTERVAL_BLOCKS;
+/** The pool's ERG floor in words, for the description and the refusal (the remote build_pool_create says the same). */
+const POOL_FLOOR = "a Full range pool with ERG needs MORE than 2.4 ERG on the ERG side (more than 2400000000 raw), and 2.4 ERG of it stays in the pool for good: nobody can ever withdraw it. A token/token pool locks 2.6 ERG of the wallet the same way. With less ERG, do not stop at this: open a wide Concentrated (V3) position for the same amount with v3_position (for example from half to double the current price); it does not need the 2.4 ERG";
+
+/* ---------------- Arguments ---------------- */
+
+function assetId(args: Args, key: string): string {
+  const value = String(args[key] ?? "").trim();
+  if (/^erg$/i.test(value)) return ERG_ID;
+  const id = value.toLowerCase();
+  if (!HEX64.test(id)) throw new PolicyRefusal(`${key} must be a 64-hex token id or "ERG"`);
+  return id;
+}
+
+function rawAmount(args: Args, key: string): bigint {
+  const value = args[key];
+  const text = typeof value === "number" && Number.isSafeInteger(value) ? String(value) : typeof value === "string" ? value.trim() : "";
+  if (!/^[1-9]\d{0,29}$/.test(text)) throw new PolicyRefusal(`${key} must be a whole raw amount above zero, as a string of digits`);
+  return BigInt(text);
+}
+
+function wholeNumber(args: Args, key: string, fallback: number | null, min: number, max: number): number {
+  const value = args[key];
+  if (value == null || value === "") {
+    if (fallback != null) return fallback;
+    throw new PolicyRefusal(`${key} is required`);
+  }
+  const n = Number(value);
+  if (!Number.isInteger(n) || n < min || n > max) throw new PolicyRefusal(`${key} must be a whole number from ${min} to ${max}`);
+  return n;
+}
+
+/* ---------------- The owner's limits ---------------- */
+
+function allowAction(ctx: ActionContext, kind: ActionKind): void {
+  const stop = stopRefusal(ctx.config);
+  if (stop) throw new PolicyRefusal(stop);
+  if (!ctx.config.actions.has(kind)) throw new PolicyRefusal(`the owner does not allow this action (${kind})`);
+}
+
+/** A register holding a Coll[Byte] ("0e" + VLQ length + bytes) as hex, or null. */
+function collBytes(register: unknown): string | null {
+  if (typeof register !== "string" || !/^0e(?:[0-9a-f]{2})+$/.test(register)) return null;
+  let length = 0;
+  let at = 2;
+  for (let shift = 0; at < register.length && shift < 35; shift += 7) {
+    const byte = Number.parseInt(register.slice(at, at + 2), 16);
+    at += 2;
+    length += (byte & 0x7f) * 2 ** shift;
+    if (byte < 0x80) return register.length === at + length * 2 ? register.slice(at) : null;
+  }
+  return null;
+}
+
+type Box = { boxId?: string; ergoTree: string; value: string | number | bigint; assets?: { tokenId: string; amount: string | number | bigint }[] | null; additionalRegisters?: Record<string, string> | null };
+
+/**
+ * Where a swap's outputs go, read from the transaction: the wallet, one miner fee of at most the fee
+ * set, the successor of a venue the swap spends (the same contract as that input), or the
+ * protocol-fee receiver a data input's config box names. Anything else is a stranger and stops the signature. `orderVenue`: a route that
+ * fills a resting order of another trader pays that order's owner; its own script checks the amount.
+ * `pools`: when the owner listed pools, every venue input must be one of them (by its NFT).
+ */
+export function swapOutputsRefusal(unsigned: unknown, own: ReadonlySet<string>, minerFee: bigint, orderVenue: boolean, pools: ReadonlySet<string>): string | null {
+  const tx = unsigned as { inputs?: Box[]; dataInputs?: Box[]; outputs?: Box[] } | null;
+  if (!tx || !Array.isArray(tx.inputs) || !Array.isArray(tx.outputs)) return "it cannot be read";
+  const venues = tx.inputs.filter((box) => !own.has(box.ergoTree));
+  if (pools.size > 0) {
+    for (const box of venues) {
+      const nft = box.assets?.[0]?.tokenId;
+      if (!nft || !pools.has(nft)) return "it spends a pool that is not on the owner's list";
+    }
+  }
+  const allowed = new Set<string>(venues.map((box) => box.ergoTree));
+  for (const box of tx.dataInputs ?? []) {
+    const receiver = collBytes(box.additionalRegisters?.R4);
+    if (receiver) allowed.add(receiver);
+  }
+  let fees = 0;
+  for (const box of tx.outputs) {
+    if (own.has(box.ergoTree)) continue;
+    if (box.ergoTree === MINER_FEE_TREE) {
+      fees += 1;
+      if (fees > 1 || BigInt(box.value) > minerFee || (box.assets ?? []).length > 0) return "the network fee is higher than set";
+      continue;
+    }
+    if (!allowed.has(box.ergoTree) && !orderVenue) return "it pays an address that is neither the wallet nor a venue of the route";
+  }
+  return fees === 1 ? null : "it has no network fee output";
+}
+
+function allowTokens(ctx: ActionContext, ...ids: string[]): void {
+  for (const id of ids) {
+    if (!ctx.config.tokens.has(id)) throw new PolicyRefusal(`token ${id.slice(0, 8)}... is not on the owner's allowlist (verified tokens, plus ERGODEX_AGENT_TOKENS)`);
+  }
+}
+
+/**
+ * Before anything is built: an action that sells ERG cannot sell more than the per-transaction limit,
+ * fees aside (they are counted after the build, on the transaction itself).
+ */
+function preflightErg(ctx: ActionContext, sell: string, amount: bigint): void {
+  const max = ctx.config.maxErgPerTx;
+  if (max === 0n || ctx.config.maxErgPerDay === 0n) return;
+  if (sell === ERG_ID && amount > max) throw new PolicyRefusal(`this would take ${nanoText(amount)} ERG out of the wallet before fees; the owner's limit is ${nanoText(max)} ERG per transaction`);
+}
+
+/** A check of wallet/checks.ts as the action's refusal. */
+function own<T>(work: () => T): T {
+  try {
+    return work();
+  } catch (error) {
+    if (error instanceof CheckRefusal) throw new PolicyRefusal(`nothing was signed: ${error.message}`);
+    throw error;
+  }
+}
+
+function ownTrees(config: AgentConfig): string[] {
+  return [config.address, ...config.addresses].map((item) => addressTree(item)).filter((tree): tree is string => tree != null);
+}
+
+const wallet = (config: AgentConfig) => ({ address: config.address, ...(config.addresses.length ? { addresses: config.addresses } : {}) });
+
+/** What the transaction takes out of the wallet, in nanoERG: its ERG and its tokens at today's Smart Route price. */
+async function valueOut(ctx: ActionContext, net: Map<string, bigint>, unvalued: readonly string[] = []): Promise<bigint> {
+  let total = 0n;
+  for (const [id, change] of net) {
+    if (change >= 0n || unvalued.includes(id)) continue;
+    if (id === ERG_ID) {
+      total += -change;
+      continue;
+    }
+    let quote: { amountOutRaw?: unknown };
+    try {
+      quote = await ctx.remote.call("get_quote", { sell: id, buy: "ERG", amount: (-change).toString() });
+    } catch (error) {
+      if (error instanceof RemoteRefusal) throw new PolicyRefusal(`cannot value token ${id.slice(0, 8)}... in ERG (${error.message}); the limits cannot be checked`);
+      throw error;
+    }
+    if (!/^\d+$/.test(String(quote.amountOutRaw ?? ""))) throw new PolicyRefusal("cannot value a token in ERG; the limits cannot be checked");
+    total += BigInt(String(quote.amountOutRaw));
+  }
+  return total;
+}
+
+interface Checked {
+  kind: ActionKind;
+  /** What the action is, in a line for the answer and the log. */
+  summary: string;
+  unsigned: unknown;
+  net: Map<string, bigint>;
+  /**
+   * Tokens the transaction's own check lets leave that have no market price: the NFT of the pool being
+   * created (it goes into the pool box) and the LP tokens of a withdrawal (they come back as both assets).
+   */
+  unvalued?: readonly string[];
+  extra?: Record<string, unknown>;
+}
+
+/**
+ * The limits on a transaction that passed its check, then the signature and the relay (live mode).
+ * Returns the action's answer.
+ */
+async function finish(ctx: ActionContext, checked: Checked): Promise<Record<string, unknown>> {
+  const { config, ledger } = ctx;
+  if (config.maxErgPerTx === 0n || config.maxErgPerDay === 0n) {
+    throw new PolicyRefusal("the owner has given this agent no allowance yet: ERGODEX_AGENT_MAX_ERG_PER_TX and ERGODEX_AGENT_MAX_ERG_PER_DAY are 0 by default. Until the owner sets them it only reads.");
+  }
+  const value = await valueOut(ctx, checked.net, checked.unvalued);
+  if (value > config.maxErgPerTx) throw new PolicyRefusal(`this would take ${nanoText(value)} ERG out of the wallet; the owner's limit is ${nanoText(config.maxErgPerTx)} ERG per transaction`);
+  const day = ledger.spent();
+  if (day.erg + value > config.maxErgPerDay) throw new PolicyRefusal(`with this the last 24 hours come to ${nanoText(day.erg + value)} ERG; the owner's limit is ${nanoText(config.maxErgPerDay)} ERG`);
+  if (day.count + 1 > config.maxTxPerDay) throw new PolicyRefusal(`the owner's limit of ${config.maxTxPerDay} transactions per 24 hours is reached`);
+  // The agent's own key: every box the transaction names must hash to its id (wallet/checks.ts).
+  if (config.signer === "key") own(() => assertOwnIds(checked.unsigned));
+  const base = { action: checked.kind, summary: checked.summary, preview: preview(config, checked.net), valueErg: nanoText(value), last24hErg: nanoText(day.erg), checks: `transaction matches the request${config.signer === "key" ? "; every input is the box it names" : ""}; within the owner's limits`, ...(checked.extra ?? {}) };
+
+  if (config.mode !== "live") {
+    return { ...base, status: "dry-run", signed: false, note: config.signer === "key" ? "Dry run: built and checked, nothing was signed or sent. The owner runs the agent with ERGODEX_AGENT_MODE=live to let its key sign inside these limits." : "Dry run: built and checked, nothing was signed or sent. The owner switches to live with ERGODEX_AGENT_MODE=live." };
+  }
+  if (!policyApproved(config)) {
+    if (config.signer === "key") throw new PolicyRefusal("the wallet's policy file is not the one the owner sealed in its keystore: nothing is signed until the owner runs `ergodex-agent-wallet wallet policy-set`.");
+    throw new PolicyRefusal(`the owner has not approved the current limits (policy ${policyHash(config)}): nothing is signed until the owner runs \`ergodex-agent-wallet approve\`. Any change of the limits needs a new approval.`);
+  }
+  // The stop is read again here: it may have come while the build was checked.
+  const stop = stopRefusal(config);
+  if (stop) throw new PolicyRefusal(`nothing was signed: ${stop}`);
+  if (config.signer === "none") {
+    // No signer here: the owner signs the checked transaction themselves.
+    mkdirSync(join(config.stateDir, "unsigned"), { recursive: true, mode: 0o700 });
+    const file = join(config.stateDir, "unsigned", `${Date.now()}-${checked.kind}.json`);
+    writeFileSync(file, JSON.stringify(checked.unsigned), { mode: 0o600 });
+    return { ...base, status: "unsigned", signed: false, file, note: "No signer is configured: the checked unsigned transaction is in `file` for the owner to sign. Or call the action with ergopay: true for a link to approve in a mobile wallet." };
+  }
+  let prepared: unknown;
+  if (ctx.prepare) {
+    try {
+      prepared = await ctx.prepare(checked.unsigned);
+    } catch (error) {
+      if (error instanceof CheckRefusal) throw new PolicyRefusal(`nothing was signed: ${error.message}`);
+      throw error;
+    }
+  }
+  // And once more right before the signature: the checks above asked the network and took their time.
+  const late = stopRefusal(config);
+  if (late) throw new PolicyRefusal(`nothing was signed: ${late}`);
+  const entry = ledger.reserve(checked.kind, value);
+  let signedText: string;
+  try {
+    signedText = await ctx.sign(checked.unsigned, prepared);
+  } catch (error) {
+    ledger.release(entry);
+    if (error instanceof CheckRefusal) throw new PolicyRefusal(`nothing was signed: ${error.message}`);
+    throw error;
+  }
+  // Signed: the reservation stays whatever happens to the relay (the signed bytes exist).
+  const sent = await relay(ctx, signedText);
+  ledger.settle(entry, sent.txId);
+  ctx.history?.add({ at: new Date().toISOString(), kind: checked.kind, summary: checked.summary, erg: value.toString(), txId: sent.txId, status: sent.ok ? "sent" : "unsent", via: sent.via });
+  ctx.log?.({ type: sent.ok ? "agent_sent" : "agent_unsent", kind: checked.kind, txId: sent.txId, via: sent.via, erg: value.toString() });
+  ctx.onSigned?.({ txId: sent.txId, sent: sent.ok, via: sent.via, kind: checked.kind, valueErg: value.toString(), ...previewRows(config, checked.net) });
+  if (!sent.ok) throw new Error(`signed but not sent (${sent.reason}); the day still counts it. Try get_tx_status ${sent.txId} before building again.`);
+  const status = await txStatus(ctx, sent.txId);
+  const signerText = config.signer === "key" ? "Signed by the agent's own key" : "Signed by the owner's node wallet";
+  return {
+    ...base,
+    status: "sent",
+    signed: true,
+    txId: sent.txId,
+    relayedBy: sent.via,
+    txStatus: status,
+    ...(prepared && typeof prepared === "object" ? { signingContext: (prepared as { headersFrom?: unknown }).headersFrom ?? null, ergoscanPresend: (prepared as { presend?: unknown }).presend ?? null } : {}),
+    note: `${signerText} and sent${sent.via === "ergoscan" ? " through ErgoScan (ErgoDEX's relay failed)" : ""}. Follow it with get_tx_status.`,
+  };
+}
+
+/** The signed transaction's own id, from the signer's JSON. */
+function signedId(text: string): string {
+  try {
+    const id = (JSON.parse(text) as { id?: unknown }).id;
+    return typeof id === "string" && HEX64.test(id) ? id : "";
+  } catch {
+    return "";
+  }
+}
+
+/**
+ * Relays a signed transaction: ErgoDEX's submit_signed_tx, then ErgoScan's submit when that fails
+ * (the same bytes: the network takes them once). Never throws; `ok` false when neither took it.
+ */
+async function relay(ctx: ActionContext, signedText: string): Promise<{ ok: boolean; txId: string; via: "ergodex" | "ergoscan" | null; reason: string }> {
+  const mine = signedId(signedText);
+  let first = "";
+  try {
+    const sent = await ctx.remote.call("submit_signed_tx", { tx: signedText });
+    const txId = String(sent?.txId ?? mine);
+    if (mine && txId !== mine) ctx.log?.({ type: "agent_relay_id_differs", own: mine, relayed: txId });
+    return { ok: true, txId, via: "ergodex", reason: "" };
+  } catch (error) {
+    first = error instanceof Error ? error.message.slice(0, 160) : "error";
+  }
+  if (!ctx.scan) return { ok: false, txId: mine, via: null, reason: `ErgoDEX: ${first}` };
+  try {
+    const txId = await ctx.scan.submit(signedText);
+    return { ok: true, txId, via: "ergoscan", reason: "" };
+  } catch (error) {
+    return { ok: false, txId: mine, via: null, reason: `ErgoDEX: ${first}; ErgoScan: ${error instanceof Error ? error.message.slice(0, 160) : "error"}` };
+  }
+}
+
+/** One look at the transaction after the relay: ErgoDEX's get_tx_status, else ErgoScan; never throws. */
+async function txStatus(ctx: ActionContext, txId: string): Promise<{ status: string; height: number | null; source: string } | null> {
+  if (!HEX64.test(txId)) return null;
+  try {
+    const answer = await ctx.remote.call("get_tx_status", { txId });
+    return { status: String(answer?.status ?? "unknown"), height: Number.isInteger(answer?.height) ? answer.height : null, source: "ergodex" };
+  } catch {}
+  try {
+    if (ctx.scan) return { ...(await ctx.scan.txStatus(txId)), source: "ergoscan" };
+  } catch {}
+  return null;
+}
+
+/**
+ * What the transaction does to the wallet, written by this code from the transaction itself (never by a
+ * model): each asset that leaves and arrives, raw and in whole units where the allowlist knows the decimals.
+ */
+/** A raw amount in whole units of `decimals`. */
+function wholeUnits(amount: bigint, decimals: number): string {
+  const text = amount.toString().padStart(decimals + 1, "0");
+  const frac = decimals ? text.slice(-decimals).replace(/0+$/, "") : "";
+  return `${text.slice(0, text.length - decimals)}${frac ? `.${frac}` : ""}`;
+}
+
+/** The same two lists for the owner's Telegram chat (link.ts): asset, raw amount, decimals. */
+export function previewRows(config: AgentConfig, net: Map<string, bigint>): { gives: EventRow[]; gets: EventRow[] } {
+  const row = ([id, change]: [string, bigint]): EventRow => ({ asset: id === ERG_ID ? "ERG" : id, raw: (change < 0n ? -change : change).toString(), decimals: config.tokens.get(id) ?? null });
+  const rows = [...net].filter(([, change]) => change !== 0n);
+  return { gives: rows.filter(([, change]) => change < 0n).map(row), gets: rows.filter(([, change]) => change > 0n).map(row) };
+}
+
+export function preview(config: AgentConfig, net: Map<string, bigint>): { walletGives: unknown[]; walletGets: unknown[] } {
+  const row = (id: string, amount: bigint) => {
+    const decimals = config.tokens.get(id);
+    const whole = decimals == null ? null : (() => {
+      const text = amount.toString().padStart(decimals + 1, "0");
+      const frac = decimals ? text.slice(-decimals).replace(/0+$/, "") : "";
+      return `${text.slice(0, text.length - decimals)}${frac ? `.${frac}` : ""}`;
+    })();
+    return { asset: id === ERG_ID ? "ERG" : id, raw: amount.toString(), amount: whole, decimals: decimals ?? null };
+  };
+  const rows = [...net].filter(([, change]) => change !== 0n);
+  return {
+    walletGives: rows.filter(([, change]) => change < 0n).map(([id, change]) => row(id, -change)),
+    walletGets: rows.filter(([, change]) => change > 0n).map(([id, change]) => row(id, change)),
+  };
+}
+
+function flows(ctx: ActionContext, unsigned: unknown, rule: RuleOf, what: string): Map<string, bigint> {
+  const result = checkFlows(unsigned, ownTrees(ctx.config), [], rule);
+  if (!result.ok) throw new PolicyRefusal(`nothing was signed: the transaction does not match ${what} (${result.reason})`);
+  return result.net;
+}
+
+/** An ErgoPay link instead of a signature here: a person reads and approves it in a mobile wallet. */
+async function viaErgoPay(ctx: ActionContext, tool: string, args: Args): Promise<Record<string, unknown>> {
+  const built = await ctx.remote.call(tool, { ...args, via: "ergopay" });
+  return { status: "ergopay", signed: false, ergopay: built.ergopay, note: "A person opens the link in a mobile Ergo wallet, reads the transaction and approves it there. Follow it with get_ergopay_status." };
+}
+
+const same = (a: unknown, b: unknown) => String(a) === String(b);
+
+/**
+ * The agent's own key places no limit order under the market: an order that sells for less than
+ * Smart Route pays now (by more than the owner's slippage cap) is a gift any taker collects at once.
+ */
+async function limitAgainstMarket(ctx: ActionContext, sell: string, buy: string, amount: bigint, price: { num: bigint; den: bigint }): Promise<void> {
+  let quote: { amountOutRaw?: unknown };
+  try {
+    quote = await ctx.remote.call("get_quote", { sell, buy, amount: amount.toString() });
+  } catch (error) {
+    if (error instanceof RemoteRefusal) throw new PolicyRefusal(`there is no market price to compare this limit price with (${error.message}); the agent's key places no order it cannot compare`);
+    throw error;
+  }
+  if (!/^\d+$/.test(String(quote?.amountOutRaw ?? ""))) throw new PolicyRefusal("the market price cannot be read; the agent's key places no order it cannot compare");
+  const market = BigInt(String(quote.amountOutRaw));
+  const cap = BigInt(10_000 - ctx.config.maxSlippageBps);
+  if (amount * price.num * 10_000n < market * price.den * cap) {
+    throw new PolicyRefusal(`this limit price sells for less than the market pays now (${amount * price.num / price.den} against ${market} raw), by more than the owner's cap of ${ctx.config.maxSlippageBps} bps: a taker would fill it at once at the wallet's loss`);
+  }
+}
+
+/* ---------------- Schemas ---------------- */
+
+const P = {
+  asset: (what: string) => ({ type: "string", description: `${what}: a token id (64 hex) or "ERG". Must be on the owner's allowlist.` }),
+  raw: (what: string) => ({ type: "string", description: `${what}, raw units as a string of digits (human amount x 10^decimals).` }),
+  ergopay: { type: "boolean", description: "true: return an ErgoPay link for a person to approve in a mobile wallet instead of signing here. The link is built when the wallet opens it, with the same checks: never a way round a refusal." },
+};
+const object = (properties: Record<string, unknown>, required: string[] = []) => ({ type: "object", properties, required, additionalProperties: false });
+
+/* ---------------- The actions ---------------- */
+
+export const ACTION_TOOLS: readonly ActionTool[] = [
+  {
+    name: "agent_status",
+    title: "Agent wallet and limits",
+    kind: "status",
+    description: "The wallet address this agent works with, whether it is in dry-run or live mode, which signer it has, the owner's limits (ERG per transaction and per 24 hours, tokens, slippage) and what the last 24 hours already used. Read it before planning trades.",
+    inputSchema: object({}),
+    run: async (_args, ctx) => {
+      const day = ctx.ledger.spent();
+      const left = (max: bigint) => (max > day.erg ? max - day.erg : 0n);
+      return {
+        ...publicConfig(ctx.config),
+        last24h: { erg: nanoText(day.erg), transactions: day.count },
+        remaining24h: { erg: nanoText(left(ctx.config.maxErgPerDay)), transactions: Math.max(0, ctx.config.maxTxPerDay - day.count) },
+        allowedTokenIds: [...ctx.config.tokens.keys()],
+        allowedPoolIds: [...ctx.config.pools],
+      };
+    },
+  },
+  {
+    name: "link_telegram",
+    title: "Link the owner's Telegram",
+    kind: "status",
+    writes: true,
+    description: "Makes a one-time link for the wallet's owner: they tap it, press Start in the ErgoDEX Telegram bot, and that chat then gets a message for every action of this agent and a Stop button. Use it when the owner asks to connect Telegram or notifications. Give the owner the `link` as it is; `code` is the same thing to type by hand. Good for 10 minutes, for one chat. It moves no funds, uses none of the limits and cannot change them.",
+    inputSchema: object({}),
+    run: async (_args, ctx) => {
+      if (!ctx.config.linkDir) throw new PolicyRefusal("Telegram is not set up for this agent wallet: the link is optional and off unless its owner configured it on the machine that runs the wallet (ERGODEX_AGENT_LINK). No link was made.");
+      let made: ReturnType<typeof createOffer>;
+      try {
+        made = createOffer(ctx.config, Date.now(), "mcp");
+      } catch (error) {
+        ctx.log?.({ type: "agent_link_failed", error: error instanceof Error ? error.message.slice(0, 160) : "error" });
+        throw new PolicyRefusal("the link to the Telegram bot cannot be written on the server right now. No link was made; the owner checks the link directory.");
+      }
+      const code = `${made.code.slice(0, CODE_LENGTH / 2)}-${made.code.slice(CODE_LENGTH / 2)}`;
+      return {
+        link: `https://t.me/${ctx.config.telegramBot}?start=agent-${made.code}`,
+        code,
+        byHand: `/agent ${code}`,
+        bot: `@${ctx.config.telegramBot}`,
+        expiresInMinutes: LINK.offerMs / 60_000,
+        note: "Give this link to the wallet's owner and nobody else: whoever opens it first gets this agent's messages and its Stop button. It works once. If the agent is already linked to another chat, this link does not move it: the owner unlinks or makes the code at the server terminal.",
+      };
+    },
+  },
+  {
+    name: "wallet_balance",
+    title: "Wallet balance (ErgoScan)",
+    kind: "status",
+    description: "What the wallet holds, read from ErgoScan (api.ergoscan.me), apart from ErgoDEX's API: ERG and every token, confirmed and pending, raw and in whole units where the decimals are known, and how many unspent boxes it has.",
+    inputSchema: object({}),
+    run: async (_args, ctx) => {
+      if (!ctx.scan) throw new PolicyRefusal("no ErgoScan is configured for this agent; use get_balances");
+      const [balance, boxes] = await Promise.all([ctx.scan.balance(ctx.config.address), ctx.scan.unspent(ctx.config.address)]);
+      const side = (row: (typeof balance)["confirmed"]) => ({
+        erg: nanoText(BigInt(row.nanoErgs)),
+        nanoErg: row.nanoErgs,
+        tokens: row.tokens.map((token) => {
+          const decimals = ctx.config.tokens.get(token.tokenId) ?? token.decimals;
+          return { tokenId: token.tokenId, name: token.name, raw: token.amount, decimals, amount: decimals == null ? null : wholeUnits(BigInt(token.amount), decimals), allowed: ctx.config.tokens.has(token.tokenId) };
+        }),
+      });
+      return { address: ctx.config.address, source: "ergoscan", confirmed: side(balance.confirmed), pending: side(balance.unconfirmed), unspentBoxes: boxes.length };
+    },
+  },
+  {
+    name: "wallet_ledger",
+    title: "The agent's own trades",
+    kind: "status",
+    description: "What this agent signed: its trade history kept next to the wallet (newest first, each with its transaction id and the ERG it counted), what the last 24 hours used of the owner's limits, and the wallet's last transactions on chain as ErgoScan lists them.",
+    inputSchema: object({ limit: { type: "integer", minimum: 1, maximum: 50, description: "How many history entries; default 20." } }),
+    run: async (args, ctx) => {
+      const limit = wholeNumber(args, "limit", 20, 1, 50);
+      const day = ctx.ledger.spent();
+      let chain: unknown = null;
+      if (ctx.scan) {
+        try {
+          chain = await ctx.scan.history(ctx.config.address, 10);
+        } catch (error) {
+          chain = { unavailable: error instanceof Error ? error.message.slice(0, 120) : "error" };
+        }
+      }
+      return {
+        trades: (ctx.history?.last(limit) ?? []).map((row) => ({ ...row, ergText: /^\d+$/.test(row.erg) ? nanoText(BigInt(row.erg)) : null })),
+        last24h: { erg: nanoText(day.erg), transactions: day.count, maxErgPerDay: nanoText(ctx.config.maxErgPerDay), maxTxPerDay: ctx.config.maxTxPerDay },
+        chain,
+      };
+    },
+  },
+  {
+    name: "swap",
+    title: "Market swap",
+    kind: "swap",
+    description: "Sells an exact amount at the market through Smart Route, in one transaction: built remotely, checked here against the request (the wallet gives at most the amount and the fees, gets at least the quote's minimum), then signed and sent in live mode.",
+    inputSchema: object({ sell: P.asset("The asset to sell"), buy: P.asset("The asset to buy"), amount: P.raw("Amount to sell"), slippageBps: { type: "integer", description: "Default 50; the owner's cap applies." }, minOutRaw: { type: "string", description: "Optional floor of your own: refuse when the minimum is lower." }, ergopay: P.ergopay }, ["sell", "buy", "amount"]),
+    run: async (args, ctx) => {
+      allowAction(ctx, "swap");
+      const sell = assetId(args, "sell");
+      const buy = assetId(args, "buy");
+      allowTokens(ctx, sell, buy);
+      const amount = rawAmount(args, "amount");
+      const slippageBps = wholeNumber(args, "slippageBps", 50, 0, 5_000);
+      if (slippageBps > ctx.config.maxSlippageBps) throw new PolicyRefusal(`slippage ${slippageBps} bps is over the owner's cap of ${ctx.config.maxSlippageBps} bps`);
+      preflightErg(ctx, sell, amount);
+      const request: Args = { sell, buy, amount: amount.toString(), slippageBps, ...(args.minOutRaw ? { minOutRaw: String(args.minOutRaw) } : {}) };
+      if (args.ergopay === true) return viaErgoPay(ctx, "build_swap", request);
+      const built = await ctx.remote.call("build_swap", { ...request, ...wallet(ctx.config), minerFee: Number(SWAP_MINER_FEE) });
+      const quote = built?.quote ?? {};
+      if (!same(quote.assetIn, sell) || !same(quote.assetOut, buy) || !same(quote.amountInRaw, amount) || !/^\d+$/.test(String(quote.minOutRaw)) || !/^\d+$/.test(String(quote.amountOutRaw))) {
+        throw new PolicyRefusal("nothing was signed: the quote is not for this request");
+      }
+      const legs: { venueId?: unknown; priceImpactBps?: unknown }[] = Array.isArray(quote.legs) ? quote.legs : [];
+      if (legs.length === 0 || legs.length > 8) throw new PolicyRefusal("nothing was signed: the route cannot be read");
+      const out = BigInt(quote.amountOutRaw);
+      const min = BigInt(quote.minOutRaw);
+      // The minimum is the quote's own output less at most the slippage asked for (one raw unit of rounding).
+      if (min * 10_000n + 10_000n < out * BigInt(10_000 - slippageBps)) throw new PolicyRefusal("nothing was signed: the minimum is further under the quote than the slippage asked for");
+      const impact = Math.max(0, ...legs.map((leg) => (typeof leg.priceImpactBps === "number" ? leg.priceImpactBps : 0)));
+      if (impact > ctx.config.maxPriceImpactBps) throw new PolicyRefusal(`price impact ${impact} bps is over the owner's cap of ${ctx.config.maxPriceImpactBps} bps: trade a smaller amount`);
+      const result = checkSignature(built.unsigned, {
+        ownTrees: ownTrees(ctx.config),
+        spend: { assetId: sell, amount },
+        receive: { assetId: buy, min },
+        minerFee: SWAP_MINER_FEE,
+        ergExtra: swapErgExtra(legs.map((leg) => String(leg.venueId)), false, buy),
+      });
+      if (!result.ok) throw new PolicyRefusal(`nothing was signed: the transaction does not match the quote (${result.reason})`);
+      const stranger = swapOutputsRefusal(built.unsigned, new Set(ownTrees(ctx.config)), SWAP_MINER_FEE, legs.some((leg) => leg.venueId === "machina-v1"), ctx.config.pools);
+      if (stranger) throw new PolicyRefusal(`nothing was signed: ${stranger}`);
+      // Each constant-product leg against the pool box this transaction spends (wallet/checks.ts).
+      const price = own(() => checkSwapPrice({ assetIn: sell, assetOut: buy, amountInRaw: quote.amountInRaw, legs: quote.legs }, (built.unsigned as { inputs?: Box[] }).inputs as never, ctx.config.maxSlippageBps, ctx.config.uncheckedVenues));
+      return finish(ctx, { kind: "swap", summary: `swap ${amount} of ${sell.slice(0, 8)} for at least ${min} of ${buy.slice(0, 8)}`, unsigned: built.unsigned, net: result.net, extra: { amountOutRaw: String(out), minOutRaw: String(min), priceImpactBps: impact, venues: legs.map((leg) => leg.venueId), priceCheck: price.legs } });
+    },
+  },
+  {
+    name: "limit_order",
+    title: "Limit order",
+    kind: "limit",
+    description: "Places a limit order (order v3): sells `amount` of `sell` for `buy` at `price` or better. Checked here: the order box is the pinned order contract with this wallet as owner and payout, this exact price, amount and expiry, and only the known executors.",
+    inputSchema: object({ sell: P.asset("The asset to sell"), buy: P.asset("The asset to buy"), amount: P.raw("Amount to sell"), price: { type: "string", description: "Units of `buy` for 1 unit of `sell`, human units, as text. A price said the other way round is inverted: buying RSN with ERG at 0.035 ERG per RSN is \"28.571428571429\"." }, expiryBlocks: { type: "integer", description: "Blocks until it expires (720 a day); 0 or omitted: the longest." }, ergopay: P.ergopay }, ["sell", "buy", "amount", "price"]),
+    run: async (args, ctx) => {
+      allowAction(ctx, "limit");
+      const sell = assetId(args, "sell");
+      const buy = assetId(args, "buy");
+      allowTokens(ctx, sell, buy);
+      const amount = rawAmount(args, "amount");
+      const priceText = String(args.price ?? "").trim();
+      const price = priceRatio(priceText, ctx.config.tokens.get(sell) as number, ctx.config.tokens.get(buy) as number);
+      if (!price) throw new PolicyRefusal("price must be a positive decimal with at most 12 places, as text");
+      const expiryBlocks = wholeNumber(args, "expiryBlocks", 0, 0, 3 * 262_800);
+      const request: Args = { sell, buy, amount: amount.toString(), price: priceText, expiryBlocks };
+      if (args.ergopay === true) return viaErgoPay(ctx, "build_limit_order", request);
+      preflightErg(ctx, sell, amount);
+      if (ctx.config.signer === "key") await limitAgainstMarket(ctx, sell, buy, amount, price);
+      const built = await ctx.remote.call("build_limit_order", { ...request, ...wallet(ctx.config), minerFee: Number(ORDER_MINER_FEE) });
+      const net = flows(ctx, built.unsigned, v3OrderRule({
+        owner: ctx.config.address,
+        givenId: sell,
+        takenId: buy,
+        givenRaw: amount,
+        price,
+        priceRule: "exact",
+        expiryBlocks: limitExpiryBlocks(expiryBlocks),
+        executors: LIMIT_EXECUTORS,
+        minerFee: ORDER_MINER_FEE,
+        ergExtra: orderSignErg(sell),
+      }), "the order");
+      return finish(ctx, { kind: "limit", summary: `limit: sell ${amount} of ${sell.slice(0, 8)} for ${buy.slice(0, 8)} at ${priceText}`, unsigned: built.unsigned, net, extra: { orderId: built.orderId ?? null } });
+    },
+  },
+  {
+    name: "cancel_order",
+    title: "Cancel an order",
+    kind: "cancel",
+    description: "Cancels one of the wallet's open orders (limit, smart order, stop, DCA plan) by the `boxId` list_orders shows. Checked here: everything the order holds comes back to this wallet, less the network fee.",
+    inputSchema: object({ boxId: { type: "string", description: "The order's current box id, from list_orders." }, ergopay: P.ergopay }, ["boxId"]),
+    run: async (args, ctx) => {
+      allowAction(ctx, "cancel");
+      const boxId = String(args.boxId ?? "").trim().toLowerCase();
+      if (!HEX64.test(boxId)) throw new PolicyRefusal("boxId must be 64 hex characters");
+      if (args.ergopay === true) return viaErgoPay(ctx, "build_cancel_order", { boxId });
+      const built = await ctx.remote.call("build_cancel_order", { boxId, ...wallet(ctx.config), minerFee: Number(ORDER_MINER_FEE) });
+      const net = flows(ctx, built.unsigned, cancelRule(boxId, ORDER_MINER_FEE), "the cancel");
+      return finish(ctx, { kind: "cancel", summary: `cancel order ${boxId.slice(0, 8)}`, unsigned: built.unsigned, net });
+    },
+  },
+  {
+    name: "dca_plan",
+    title: "DCA plan",
+    kind: "dca",
+    description: "Starts a DCA plan: `amount` sold in `parts` equal parts, one every `intervalBlocks` blocks (a block is about 2 minutes; the endpoint names its minimum between parts, an hour unless it says less), each through Smart Route by ErgoDEX's executor, one payout at the end. One signature locks the whole amount and the executor fees in the order; cancel_order returns what is left. Hourly for a week: parts 168, intervalBlocks 30. The whole amount counts against the per-transaction limit.",
+    inputSchema: object({ sell: P.asset("The asset to sell"), buy: P.asset("The asset to accumulate"), amount: P.raw("Total amount to sell over the plan"), parts: { type: "integer", minimum: 2, maximum: 1000 }, intervalBlocks: { type: "integer", minimum: DCA_MIN_INTERVAL_BLOCKS }, capBps: { type: "integer", enum: [1000, 2500, 5000], description: "Price cap; default 2500. The owner's cap applies." }, ergopay: P.ergopay }, ["sell", "buy", "amount", "parts", "intervalBlocks"]),
+    run: async (args, ctx) => {
+      allowAction(ctx, "dca");
+      const sell = assetId(args, "sell");
+      const buy = assetId(args, "buy");
+      allowTokens(ctx, sell, buy);
+      const amount = rawAmount(args, "amount");
+      const parts = wholeNumber(args, "parts", null, 2, 1_000);
+      const intervalBlocks = wholeNumber(args, "intervalBlocks", null, DCA_MIN_INTERVAL_BLOCKS, 66_960);
+      const capBps = wholeNumber(args, "capBps", 2_500, 1_000, 5_000);
+      if (capBps > ctx.config.maxDcaCapBps) throw new PolicyRefusal(`price cap ${capBps} bps is over the owner's cap of ${ctx.config.maxDcaCapBps} bps`);
+      preflightErg(ctx, sell, amount);
+      const request: Args = { sell, buy, amount: amount.toString(), parts, intervalBlocks, capBps };
+      if (args.ergopay === true) return viaErgoPay(ctx, "build_dca_plan", request);
+      const built = await ctx.remote.call("build_dca_plan", { ...request, ...wallet(ctx.config), minerFee: Number(ORDER_MINER_FEE) });
+      const quote = built?.quote ?? {};
+      if (!same(quote.assetIn, sell) || !same(quote.assetOut, buy) || !same(quote.amountInRaw, amount) || quote.parts !== parts || quote.intervalBlocks !== intervalBlocks
+        || !/^[1-9]\d*$/.test(String(quote.priceNum)) || !/^[1-9]\d*$/.test(String(quote.priceDenom)) || !/^\d+$/.test(String(quote.partOutRaw))) {
+        throw new PolicyRefusal("nothing was signed: the plan's quote is not for this request");
+      }
+      // The cap is today's part price less at most capBps, per part sold (as the builder computes it).
+      const part = amount / BigInt(parts);
+      if (BigInt(quote.priceDenom) !== part || BigInt(quote.priceNum) < (BigInt(quote.partOutRaw) * 10_000n) / BigInt(10_000 + capBps)) {
+        throw new PolicyRefusal("nothing was signed: the plan's price cap is looser than asked");
+      }
+      // The order ends with its last period, and for parts under an hour apart a few blocks later (dca3.ts graceBlocks).
+      const expiryBlocks = parts * intervalBlocks + graceBlocks(intervalBlocks);
+      const net = flows(ctx, built.unsigned, v3OrderRule({
+        owner: ctx.config.address,
+        givenId: sell,
+        takenId: buy,
+        givenRaw: amount,
+        price: { num: BigInt(quote.priceNum), den: BigInt(quote.priceDenom) },
+        priceRule: { underBps: 200 },
+        expiryBlocks,
+        executors: OUR_EXECUTORS,
+        schedule: { intervalBlocks, parts },
+        minerFee: ORDER_MINER_FEE,
+        ergExtra: orderSignErg(sell, parts),
+      }), "the plan");
+      return finish(ctx, { kind: "dca", summary: `DCA: ${amount} of ${sell.slice(0, 8)} into ${buy.slice(0, 8)}, ${parts} parts every ${intervalBlocks} blocks`, unsigned: built.unsigned, net, extra: { orderId: built.orderId ?? null, partRaw: String(part), executorFeeRaw: quote.feeRaw ?? null, planDays: Number(((parts * intervalBlocks) / 720).toFixed(2)) } });
+    },
+  },
+  {
+    name: "stop_order",
+    title: "Stop or OCO order",
+    kind: "stop",
+    description: "Places a stop (with `takeProfit`, an OCO) between ERG and a token: ErgoDEX's executor sells when the market crosses the stop, never under the floor. Prices are TOKEN per ERG as text. Checked here: the order box is the pinned order contract of this wallet with the quoted floor, stop and take profit, and the ErgoDEX executor alone.",
+    inputSchema: object({ sell: P.asset("The asset to sell when the stop triggers"), buy: P.asset("The asset to receive (one side is ERG)"), amount: P.raw("Amount to sell"), stop: { type: "string", description: "Stop price as text, TOKEN per ERG (how many tokens 1 ERG buys), also when the token is priced in ERG: a stop at 0.03 ERG per RSN is \"33.333333\". Selling a token it is above the market number; selling ERG, below." }, takeProfit: { type: "string", description: "Optional take profit, TOKEN per ERG: makes it an OCO." }, slippageBps: { type: "integer", description: "How far under the stop the sale may go; default 500." }, expiryBlocks: { type: "integer", description: "Blocks until it expires (720 a day); 0 or omitted: the longest." }, ergopay: P.ergopay }, ["sell", "buy", "amount", "stop"]),
+    run: async (args, ctx) => {
+      allowAction(ctx, "stop");
+      const sell = assetId(args, "sell");
+      const buy = assetId(args, "buy");
+      allowTokens(ctx, sell, buy);
+      const amount = rawAmount(args, "amount");
+      const expiryBlocks = wholeNumber(args, "expiryBlocks", 0, 0, 3 * 262_800);
+      preflightErg(ctx, sell, amount);
+      const request: Args = { sell, buy, amount: amount.toString(), stop: String(args.stop ?? ""), expiryBlocks, ...(args.takeProfit ? { takeProfit: String(args.takeProfit) } : {}), ...(args.slippageBps != null ? { slippageBps: wholeNumber(args, "slippageBps", null, 0, 5_000) } : {}) };
+      if (args.ergopay === true) return viaErgoPay(ctx, "build_stop_order", request);
+      const built = await ctx.remote.call("build_stop_order", { ...request, ...wallet(ctx.config), minerFee: Number(ORDER_MINER_FEE) });
+      const quote = built?.quote ?? {};
+      const ratio = (r: { num?: unknown; den?: unknown } | null | undefined) => {
+        if (!r || !/^[1-9]\d*$/.test(String(r.num)) || !/^[1-9]\d*$/.test(String(r.den))) throw new PolicyRefusal("nothing was signed: the stop's terms cannot be read");
+        return { num: BigInt(String(r.num)), den: BigInt(String(r.den)) };
+      };
+      if (!same(quote.assetIn, sell) || !same(quote.assetOut, buy) || !same(quote.amountInRaw, amount) || !Number.isInteger(quote.confirmBlocks)) throw new PolicyRefusal("nothing was signed: the stop's quote is not for this request");
+      if (Boolean(args.takeProfit) !== Boolean(quote.tp)) throw new PolicyRefusal("nothing was signed: the stop's quote is not for this request");
+      const net = flows(ctx, built.unsigned, v3OrderRule({
+        owner: ctx.config.address,
+        givenId: sell,
+        takenId: buy,
+        givenRaw: amount,
+        price: ratio(quote.floor),
+        priceRule: "exact",
+        expiryBlocks: limitExpiryBlocks(expiryBlocks),
+        executors: OUR_EXECUTORS,
+        protect: { stop: ratio(quote.stop), tp: quote.tp ? ratio(quote.tp) : null, confirmBlocks: quote.confirmBlocks },
+        minerFee: ORDER_MINER_FEE,
+        ergExtra: orderSignErg(sell),
+      }), "the stop");
+      return finish(ctx, { kind: "stop", summary: `stop: sell ${amount} of ${sell.slice(0, 8)} at ${quote.stopPrice}, floor ${quote.floorPrice}`, unsigned: built.unsigned, net, extra: { orderId: built.orderId ?? null, stopPrice: quote.stopPrice, floorPrice: quote.floorPrice, takeProfitPrice: quote.tpPrice ?? null } });
+    },
+  },
+  {
+    name: "smart_order",
+    title: "Smart order",
+    kind: "smart",
+    description: "For a large swap that get_quote offers as `smartOrder`: an order v3 ErgoDEX's executor fills venue by venue over a few blocks with a guaranteed minimum and one payout. Checked here like a limit order, with the guarantee as its price.",
+    inputSchema: object({ sell: P.asset("The asset to sell"), buy: P.asset("The asset to buy"), amount: P.raw("Amount to sell"), slippageBps: { type: "integer" }, ergopay: P.ergopay }, ["sell", "buy", "amount"]),
+    run: async (args, ctx) => {
+      allowAction(ctx, "smart");
+      const sell = assetId(args, "sell");
+      const buy = assetId(args, "buy");
+      allowTokens(ctx, sell, buy);
+      const amount = rawAmount(args, "amount");
+      const slippageBps = wholeNumber(args, "slippageBps", 50, 0, 5_000);
+      if (slippageBps > ctx.config.maxSlippageBps) throw new PolicyRefusal(`slippage ${slippageBps} bps is over the owner's cap of ${ctx.config.maxSlippageBps} bps`);
+      preflightErg(ctx, sell, amount);
+      const request: Args = { sell, buy, amount: amount.toString(), slippageBps };
+      if (args.ergopay === true) return viaErgoPay(ctx, "build_smart_order", request);
+      const built = await ctx.remote.call("build_smart_order", { ...request, ...wallet(ctx.config), minerFee: Number(ORDER_MINER_FEE) });
+      const offer = built?.offer ?? {};
+      if (!/^[1-9]\d*$/.test(String(offer.minOutRaw)) || !Number.isInteger(offer.expiryBlocks) || !same(built?.order?.sell, sell) || !same(built?.order?.buy, buy) || !same(built?.order?.amountRaw, amount)) {
+        throw new PolicyRefusal("nothing was signed: the offer is not for this request");
+      }
+      const net = flows(ctx, built.unsigned, v3OrderRule({
+        owner: ctx.config.address,
+        givenId: sell,
+        takenId: buy,
+        givenRaw: amount,
+        price: { num: BigInt(offer.minOutRaw), den: amount },
+        priceRule: "atLeast",
+        expiryBlocks: offer.expiryBlocks,
+        executors: OUR_EXECUTORS,
+        minerFee: ORDER_MINER_FEE,
+        ergExtra: orderSignErg(sell),
+      }), "the order");
+      return finish(ctx, { kind: "smart", summary: `smart order: sell ${amount} of ${sell.slice(0, 8)} for at least ${offer.minOutRaw} of ${buy.slice(0, 8)}`, unsigned: built.unsigned, net, extra: { orderId: built.orderId ?? null, minOutRaw: String(offer.minOutRaw) } });
+    },
+  },
+  {
+    name: "pool_create",
+    title: "Create a Full range pool",
+    kind: "pool",
+    description: `Opens a Full range pool for a pair that has none at this fee tier: two transactions (the pool's NFT, then the pool with both amounts), each checked, signed and sent in turn in live mode. ERG FLOOR: ${POOL_FLOOR}. The ratio of the amounts sets the opening price: read the market first. In dry-run only the first transaction can be built and checked.`,
+    inputSchema: object({ tokenX: P.asset("First asset (ERG here when the pool has ERG)"), tokenY: P.asset("Second asset"), amountX: P.raw("Amount of tokenX; when it is ERG, more than 2400000000 (2.4 ERG), of which 2.4 ERG stays in the pool for good"), amountY: P.raw("Amount of tokenY"), feeBps: { type: "number", description: "A fee tier of get_pool_fee_tiers, in basis points (30 = 0.3 %)." } }, ["tokenX", "tokenY", "amountX", "amountY", "feeBps"]),
+    run: async (args, ctx) => {
+      allowAction(ctx, "pool");
+      const xId = assetId(args, "tokenX");
+      const yId = assetId(args, "tokenY");
+      allowTokens(ctx, xId, yId);
+      const x = rawAmount(args, "amountX");
+      const y = rawAmount(args, "amountY");
+      // Before anything is built or minted: a pool that cannot open would leave a minted NFT and a spent fee.
+      const ergSide = xId === ERG_ID ? x : yId === ERG_ID ? y : null;
+      if (ergSide != null && ergSide <= CP_RENT_FLOOR_NANO.n2t) throw new PolicyRefusal(`nothing was built: ${nanoText(ergSide)} ERG is not enough, ${POOL_FLOOR}.`);
+      const pool: Args = { tokenX: xId, tokenY: yId, amountX: x.toString(), amountY: y.toString(), feeBps: Number(args.feeBps) };
+      // The second transaction is what moves the amounts: its limits are checked before the first is signed.
+      const both = await valueOut(ctx, new Map([[xId, -x], [yId, xId === yId ? 0n : -y]]));
+      if (both > ctx.config.maxErgPerTx) throw new PolicyRefusal(`the pool would take ${nanoText(both)} ERG out of the wallet; the owner's limit is ${nanoText(ctx.config.maxErgPerTx)} ERG per transaction`);
+      const minted = await ctx.remote.call("build_pool_create", { ...pool, step: "mint", ...wallet(ctx.config) });
+      const nftId = String(minted?.nftId ?? "");
+      const firstInput = (minted?.unsigned as { inputs?: { boxId?: string }[] } | null)?.inputs?.[0]?.boxId;
+      if (!HEX64.test(nftId) || nftId !== firstInput) throw new PolicyRefusal("nothing was signed: the pool NFT is not this transaction's own");
+      const mint = await finish(ctx, { kind: "pool", summary: `new pool ${xId.slice(0, 8)}/${yId.slice(0, 8)}, step 1 of 2: mint the pool NFT`, unsigned: minted.unsigned, net: flows(ctx, minted.unsigned, cpMintRule(), "the new pool"), extra: { nftId } });
+      if (mint.status !== "sent") return { ...mint, step: 1, steps: 2, note: `${String(mint.note)} Step 2 (the pool itself) is built only after step 1 is on its way.` };
+      const created = await ctx.remote.call("build_pool_create", { ...pool, step: "create", nftId, ...wallet(ctx.config) });
+      const create = await finish(ctx, { kind: "pool", summary: `new pool ${xId.slice(0, 8)}/${yId.slice(0, 8)}, step 2 of 2: open the pool`, unsigned: created.unsigned, net: flows(ctx, created.unsigned, cpCreateRule({ xId, yId, x, y, nftId }), "the new pool"), unvalued: [nftId], extra: { poolId: created.poolId ?? nftId, lpId: created.lpId ?? null } });
+      return { ...create, step: 2, steps: 2, mintTxId: mint.txId };
+    },
+  },
+  {
+    name: "v3_position",
+    title: "Open a Concentrated (V3) position",
+    kind: "pool",
+    description: "Opens a Concentrated (V3) liquidity position: liquidity that works while the price is inside a range. Prices are whole units of tokenY for 1 whole unit of tokenX; name ONE amount, the other follows from the range and the current price. A wide range (for example half to double the current price) is the way to provide liquidity with less than the 2.4 ERG a Full range pool needs. Checked here: the position box stands under the pinned range contract with exactly the planned amounts, range and fee, the side you named is the amount you named, and the wallet gets the position's key.",
+    inputSchema: object({ tokenX: P.asset("First asset (ERG here when the pair has ERG)"), tokenY: P.asset("Second asset"), priceLower: { type: "string", description: "Lower bound of the range, tokenY per tokenX, whole units, as text." }, priceUpper: { type: "string", description: "Upper bound of the range, tokenY per tokenX, whole units, as text." }, amountX: P.raw("Amount of tokenX (this or amountY)"), amountY: P.raw("Amount of tokenY (this or amountX)"), feePpm: { type: "integer", description: "Pool fee in parts per million (3000 = 0.3 %)." } }, ["tokenX", "tokenY", "priceLower", "priceUpper", "feePpm"]),
+    run: async (args, ctx) => {
+      allowAction(ctx, "pool");
+      const tokenX = assetId(args, "tokenX");
+      const tokenY = assetId(args, "tokenY");
+      allowTokens(ctx, tokenX, tokenY);
+      const side = args.amountX != null && args.amountX !== "" ? "x" : "y";
+      if ((args.amountX != null && args.amountX !== "") === (args.amountY != null && args.amountY !== "")) throw new PolicyRefusal("give exactly one of amountX and amountY");
+      const named = rawAmount(args, side === "x" ? "amountX" : "amountY");
+      const feePpm = wholeNumber(args, "feePpm", null, 1, 999_999);
+      const range: Args = { tokenX, tokenY, priceLower: String(args.priceLower ?? ""), priceUpper: String(args.priceUpper ?? ""), [side === "x" ? "amountX" : "amountY"]: named.toString(), feePpm };
+      const plan = await ctx.remote.call("get_v3_position_quote", range);
+      const whole = (value: unknown) => {
+        if (!/^\d+$/.test(String(value ?? ""))) throw new PolicyRefusal("nothing was signed: the position plan cannot be read");
+        return BigInt(String(value));
+      };
+      const shown = { tokenX, tokenY, x: whole(plan?.x), y: whole(plan?.y), vx: whole(plan?.vx), vy: whole(plan?.vy), feePpm: BigInt(feePpm) };
+      // The side that was named is the amount that was named; the other one is the plan's and is capped by the limits below.
+      if (!same(plan?.tokenX, tokenX) || !same(plan?.tokenY, tokenY) || plan?.feePpm !== feePpm || (side === "x" ? shown.x : shown.y) !== named) throw new PolicyRefusal("nothing was signed: the position plan is not for this request");
+      const built = await ctx.remote.call("build_v3_position", { ...range, expect: { x: shown.x.toString(), y: shown.y.toString() }, ...wallet(ctx.config), minerFee: Number(ORDER_MINER_FEE) });
+      const net = flows(ctx, built.unsigned, clCreateRule(shown, ORDER_MINER_FEE), "the position");
+      return finish(ctx, { kind: "pool", summary: `V3 position ${tokenX.slice(0, 8)}/${tokenY.slice(0, 8)}, range ${String(range.priceLower)} to ${String(range.priceUpper)}`, unsigned: built.unsigned, net, extra: { positionId: built.positionId ?? null, priceCurrent: plan.priceCurrent ?? null, xRaw: shown.x.toString(), yRaw: shown.y.toString() } });
+    },
+  },
+  {
+    name: "pool_deposit",
+    title: "Add liquidity to a Full range pool",
+    kind: "pool",
+    description: "Adds liquidity to an existing Full range pool (cp-v1): one side and its amount, the other follows the pool's ratio. Checked here on the pool box the transaction spends: the wallet gives at most that plan and gets at least its LP tokens.",
+    inputSchema: object({ poolId: { type: "string", description: "Pool id (64 hex) of a cp-v1 pool, from list_pools." }, side: { type: "string", enum: ["x", "y"], description: "Which side `amount` is of, as list_pools orders the pool." }, amount: P.raw("Amount of that side") }, ["poolId", "side", "amount"]),
+    run: async (args, ctx) => {
+      allowAction(ctx, "pool");
+      const ids = await poolIds(ctx, args);
+      const side = args.side === "y" ? "y" : "x";
+      const amount = rawAmount(args, "amount");
+      const built = await ctx.remote.call("build_pool_deposit", { poolId: ids.poolId, side, amount: amount.toString(), ...wallet(ctx.config) });
+      const net = flows(ctx, built.unsigned, cpDepositRule(ids, side, amount), "the deposit");
+      return finish(ctx, { kind: "pool", summary: `deposit ${amount} (side ${side}) into pool ${ids.poolId.slice(0, 8)}`, unsigned: built.unsigned, net });
+    },
+  },
+  {
+    name: "pool_redeem",
+    title: "Withdraw liquidity from a Full range pool",
+    kind: "pool",
+    description: "Withdraws liquidity from a Full range pool (cp-v1): `lp` LP tokens in, both assets back at the pool's ratio. Checked here on the pool box the transaction spends.",
+    inputSchema: object({ poolId: { type: "string", description: "Pool id (64 hex) of a cp-v1 pool, from list_pools." }, lp: P.raw("LP tokens to redeem") }, ["poolId", "lp"]),
+    run: async (args, ctx) => {
+      allowAction(ctx, "pool");
+      const ids = await poolIds(ctx, args);
+      const lp = rawAmount(args, "lp");
+      const built = await ctx.remote.call("build_pool_redeem", { poolId: ids.poolId, lp: lp.toString(), ...wallet(ctx.config) });
+      const net = flows(ctx, built.unsigned, cpRedeemRule(ids, lp), "the withdrawal");
+      return finish(ctx, { kind: "pool", summary: `redeem ${lp} LP of pool ${ids.poolId.slice(0, 8)}`, unsigned: built.unsigned, net, unvalued: [ids.lpId] });
+    },
+  },
+];
+
+/** A Full range pool's assets from the catalogue; both sides must be on the owner's allowlist. */
+async function poolIds(ctx: ActionContext, args: Args): Promise<{ poolId: string; xId: string; yId: string; lpId: string }> {
+  const poolId = String(args.poolId ?? "").trim().toLowerCase();
+  if (!HEX64.test(poolId)) throw new PolicyRefusal("poolId must be 64 hex characters");
+  const listed = await ctx.remote.call("list_pools", { query: poolId, limit: 5 });
+  const row = (Array.isArray(listed?.pools) ? listed.pools : []).find((pool: { poolId?: unknown }) => pool.poolId === poolId);
+  if (!row || row.venueId !== "cp-v1" || !HEX64.test(String(row.lpTokenId))) throw new PolicyRefusal("this is not a Full range (cp-v1) pool of the catalogue");
+  allowTokens(ctx, String(row.x.id), String(row.y.id));
+  return { poolId, xId: String(row.x.id), yId: String(row.y.id), lpId: String(row.lpTokenId) };
+}

@@ -1,0 +1,9 @@
+{
+  "name": "ergodex-agent-wallet-e2e",
+  "private": true,
+  "type": "module",
+  "description": "End-to-end check of the built package with the official MCP client. Its dependency is installed in this folder only, by hand, and is no part of the published package.",
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "1.32.2"
+  }
+}

@@ -1,0 +1,57 @@
+{
+  "name": "ergodex-agent-wallet",
+  "version": "0.1.0",
+  "description": "A hot wallet for an AI agent on ErgoDEX (Ergo): an MCP server that builds trades through the hosted ErgoDEX tools, checks every transaction itself against the owner's limits, and signs with its own key. Dry run by default.",
+  "license": "MIT",
+  "author": "ErgoDEX",
+  "homepage": "https://github.com/ergodex/agent-wallet#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ergodex/agent-wallet.git"
+  },
+  "bugs": {
+    "url": "https://github.com/ergodex/agent-wallet/issues"
+  },
+  "keywords": [
+    "ergo",
+    "ergodex",
+    "mcp",
+    "model-context-protocol",
+    "ai-agent",
+    "wallet",
+    "dex",
+    "defi"
+  ],
+  "type": "module",
+  "bin": {
+    "ergodex-agent-wallet": "dist/cli.js"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "SECURITY.md",
+    "CHANGELOG.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "os": [
+    "!win32"
+  ],
+  "scripts": {
+    "clean": "node scripts/clean.mjs",
+    "build": "node scripts/clean.mjs dist && tsc -p tsconfig.build.json && node scripts/bin-mode.mjs",
+    "typecheck": "tsc -p tsconfig.json",
+    "test": "node scripts/clean.mjs build && tsc -p tsconfig.test.json && node --test \"build/test/*.test.js\"",
+    "e2e": "node e2e/wallet-e2e.mjs",
+    "prepare": "npm run build"
+  },
+  "dependencies": {
+    "ergo-lib-wasm-nodejs": "0.28.0"
+  },
+  "devDependencies": {
+    "@types/node": "22.20.5",
+    "typescript": "5.9.3"
+  }
+}

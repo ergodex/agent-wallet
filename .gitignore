@@ -1,0 +1,16 @@
+node_modules/
+dist/
+build/
+*.tgz
+*.log
+.DS_Store
+
+# Never commit a wallet, a password or a token.
+keystore.json
+policy.json
+ledger.json
+history.jsonl
+*.env
+.env*
+wallet-password
+http-token

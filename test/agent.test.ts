@@ -1,0 +1,931 @@
+// The owner's limits and the check of every transaction run outside the model. These tests use real
+// unsigned builds (test/fixtures: a synthetic wallet, never signed), a fake remote and a fake signer.
+// No signature is made and nothing is sent anywhere.
+import assert from "node:assert/strict";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test, { after } from "node:test";
+import { ACTION_TOOLS, swapOutputsRefusal, type ActionContext } from "../src/actions.ts";
+import { approvalFile, ergToNano, nanoText, policyApproved, policyHash, publicConfig, readConfig, stopFile, stopRefusal, stopState } from "../src/config.ts";
+import { Ledger } from "../src/ledger.ts";
+import { codeHash, CODE_ALPHABET, createOffer, emitEvent, LINK, linkPaths, offerTaken, watchStop, type EventBody } from "../src/link.ts";
+import { RemoteRefusal, createRemote, type Remote } from "../src/remote.ts";
+import { callTool, handleMessage, listTools, passThrough } from "../src/server.ts";
+import { assertSameTx, nodeSign, signRequest } from "../src/signer.ts";
+import { base58Encode, blake2b } from "../src/shared/hash.ts";
+import { boxBytesOf, boxIdOf, ERG_ID, type TxBox } from "../src/shared/sign-check-model.ts";
+import { collLongs } from "../src/shared/sign-check-ops.ts";
+import { fixturePath } from "./paths.ts";
+
+interface Fixture {
+  label: string;
+  kind: string;
+  shown: { assetIn: string; amountIn: string; assetOut: string | null; minOut: string | null; venues: string[]; feeRaw: string | null; parts?: number };
+  unsigned: { inputs: (TxBox & { extension?: Record<string, string> })[]; dataInputs: TxBox[]; outputs: TxBox[] };
+}
+const FIXTURES: Fixture[] = JSON.parse(readFileSync(fixturePath("swap-builds.json"), "utf8"));
+/**
+ * A fixture as the chain would have it: the scrubber gave every minted order token one placeholder id, a
+ * live build mints the first input's id, so an order box gets it back.
+ */
+const fixture = (label: string) => {
+  const f = structuredClone(FIXTURES.find((item) => item.label === label) as Fixture);
+  const box = f.unsigned.outputs[0];
+  if (box.ergoTree.startsWith("10020e24")) (box.assets as { tokenId: string }[])[0].tokenId = f.unsigned.inputs[0].boxId as string;
+  return f;
+};
+
+/** The fixtures' synthetic wallet: a P2PK tree on a made-up key, and its address. */
+const WALLET_TREE = `0008cd02${"5e".repeat(32)}`;
+const p2pk = (tree: string) => {
+  const head = Uint8Array.from([0x01, ...Buffer.from(tree.slice(6), "hex")]);
+  return base58Encode(Uint8Array.from([...head, ...blake2b(head).subarray(0, 4)]));
+};
+const OWNER = p2pk(WALLET_TREE);
+const SIGUSD = "03faf2cb329f2e90d6d23b58d91bbb6c046aa143261cc21f52fbe2824bfcbf04";
+const UNLISTED = "7ba2a85fdb302a181578b1f64cb4a533d89b3f8de4159efece75da41041537f9";
+
+/**
+ * The owner's settings of these tests: limits from the environment (signer "none" unless a test names
+ * the node signer; the agent's own key has its tests in wallet.test.ts), an allowance of 5 ERG a
+ * transaction and 20 a day unless a test says otherwise.
+ */
+const env = (more: Record<string, string> = {}) => ({ ERGODEX_AGENT_SIGNER: "none", ERGODEX_MCP_URL: "https://endpoint.example/mcp", ERGODEX_AGENT_ADDRESS: OWNER, ERGODEX_AGENT_STATE: mkdtempSync(join(tmpdir(), "agent-test-")), ERGODEX_AGENT_MAX_ERG_PER_TX: "5", ERGODEX_AGENT_MAX_ERG_PER_DAY: "20", ...more });
+
+interface Calls {
+  remote: { name: string; args: Record<string, unknown> }[];
+  signed: unknown[];
+}
+
+/** A context over a fake remote (`answers` by tool name) and a fake signer that returns `signedText`. */
+function context(more: Record<string, string>, answers: Record<string, unknown | ((args: Record<string, unknown>) => unknown)>, signedText = '{"id":"signed"}'): { ctx: ActionContext; calls: Calls } {
+  const config = readConfig(env(more));
+  // The owner approved these limits (the approve command), unless the test is about not having done so.
+  if (more.TEST_UNAPPROVED !== "1") writeFileSync(approvalFile(config), policyHash(config));
+  const calls: Calls = { remote: [], signed: [] };
+  const remote: Remote = {
+    tools: async () => [{ name: "get_quote" }, { name: "build_swap" }, { name: "submit_signed_tx" }, { name: "list_orders" }],
+    call: async (name, args) => {
+      calls.remote.push({ name, args });
+      const answer = answers[name];
+      if (answer === undefined) throw new RemoteRefusal(`${name}: no route`);
+      return typeof answer === "function" ? (answer as (a: Record<string, unknown>) => unknown)(args) : answer;
+    },
+  };
+  const ctx: ActionContext = { config, remote, ledger: new Ledger(config.stateDir), sign: async (unsigned) => (calls.signed.push(unsigned), signedText) };
+  return { ctx, calls };
+}
+
+const run = async (ctx: ActionContext, name: string, args: Record<string, unknown>) => {
+  const answer = await callTool(ctx, name, args);
+  return { isError: answer.isError, text: answer.content[0].text, json: answer.isError ? null : JSON.parse(answer.content[0].text) };
+};
+
+/** What the remote build_swap answers for a route fixture. */
+function swapAnswer(f: Fixture, change: Partial<{ minOutRaw: string; amountOutRaw: string; impact: number }> = {}) {
+  const min = change.minOutRaw ?? (f.shown.minOut as string);
+  return {
+    kind: "swap",
+    quote: { assetIn: f.shown.assetIn, assetOut: f.shown.assetOut, amountInRaw: f.shown.amountIn, amountOutRaw: change.amountOutRaw ?? min, minOutRaw: min, slippageBps: 50, legs: f.shown.venues.map((venueId) => ({ venueId, priceImpactBps: change.impact ?? 4 })) },
+    unsigned: f.unsigned,
+  };
+}
+
+/* ---------------- config ---------------- */
+
+test("config: dry-run unless the owner says otherwise; the hosted endpoint by default; the verified list is the allowlist", () => {
+  const config = readConfig({ ERGODEX_AGENT_SIGNER: "none", ERGODEX_AGENT_ADDRESS: OWNER, ERGODEX_AGENT_STATE: mkdtempSync(join(tmpdir(), "agent-test-")) });
+  assert.equal(config.mode, "dry-run");
+  assert.equal(config.signer, "none");
+  assert.equal(config.mcpUrl, "https://mcp.ergodex.io");
+  // No allowance until the owner gives one.
+  assert.equal(config.maxErgPerTx, 0n);
+  assert.equal(config.maxErgPerDay, 0n);
+  assert.equal(config.pools.size, 0);
+  assert.equal(config.maxSlippageBps, 100);
+  assert.equal(config.tokens.get(ERG_ID), 9);
+  assert.equal(config.tokens.get(SIGUSD), 2);
+  assert.equal(config.tokens.has(UNLISTED), false);
+  assert.equal(readConfig(env({ ERGODEX_AGENT_TOKENS: `${UNLISTED}:0` })).tokens.get(UNLISTED), 0);
+});
+
+test("config: refuses what it cannot read, and a node signer without the owner's node", () => {
+  assert.throws(() => readConfig(env({ ERGODEX_MCP_URL: "ftp://endpoint.example" })), /ERGODEX_MCP_URL/);
+  assert.throws(() => readConfig(env({ ERGODEX_AGENT_SIGNER: "ledger" })), /key, node or none/);
+  assert.throws(() => readConfig(env({ ERGODEX_AGENT_ADDRESS: "9abc" })), /ERGODEX_AGENT_ADDRESS/);
+  assert.throws(() => readConfig(env({ ERGODEX_AGENT_MODE: "yolo" })), /dry-run or live/);
+  assert.throws(() => readConfig(env({ ERGODEX_AGENT_SIGNER: "node" })), /ERGO_NODE_URL and ERGO_NODE_API_KEY/);
+  assert.throws(() => readConfig(env({ ERGODEX_AGENT_TOKENS: UNLISTED })), /<64-hex token id>:<decimals>/);
+  assert.throws(() => readConfig(env({ ERGODEX_AGENT_MAX_ERG_PER_TX: "50", ERGODEX_AGENT_MAX_ERG_PER_DAY: "10" })), /under/);
+  assert.throws(() => readConfig(env({ ERGODEX_AGENT_ACTIONS: "swap,withdraw-all" })), /unknown action/);
+  assert.equal(ergToNano("0.5", "x"), 500_000_000n);
+  assert.equal(nanoText(1_002_000_000n), "1.002");
+});
+
+test("config: what the agent may read has no node key and no endpoint password", () => {
+  const config = readConfig(env({ ERGODEX_AGENT_SIGNER: "node", ERGO_NODE_URL: "http://127.0.0.1:9053/", ERGO_NODE_API_KEY: "s3cret-key", ERGODEX_MCP_AUTH: "user:pa55word" }));
+  assert.equal(config.nodeUrl, "http://127.0.0.1:9053");
+  const text = JSON.stringify(publicConfig(config));
+  assert.doesNotMatch(text, /s3cret-key|pa55word|9053/);
+});
+
+/* ---------------- ledger ---------------- */
+
+test("ledger: a reservation counts until it is released; entries leave after 24 hours; a broken file is an error", () => {
+  let now = 1_000_000_000_000;
+  const dir = mkdtempSync(join(tmpdir(), "agent-ledger-"));
+  const ledger = new Ledger(dir, () => now);
+  assert.deepEqual(ledger.spent(), { erg: 0n, count: 0 });
+  const first = ledger.reserve("swap", 3_000_000_000n);
+  now += 1;
+  const second = ledger.reserve("swap", 2_000_000_000n);
+  assert.deepEqual(ledger.spent(), { erg: 5_000_000_000n, count: 2 });
+  ledger.release(second);
+  ledger.settle(first, "tx1");
+  assert.deepEqual(new Ledger(dir, () => now).day().map((row) => [row.erg, row.txId]), [["3000000000", "tx1"]]);
+  now += 24 * 3600_000 + 1;
+  assert.deepEqual(ledger.spent(), { erg: 0n, count: 0 });
+  writeFileSync(join(dir, "ledger.json"), "{broken");
+  assert.throws(() => ledger.spent());
+});
+
+/* ---------------- signer ---------------- */
+
+test("signer: the request names inputs by id with their context variables and carries the boxes as the chain serializes them", () => {
+  const f = fixture("ERG to CRUX 4 ERG");
+  const text = signRequest(f.unsigned);
+  const body = JSON.parse(text) as { tx: { inputs: { boxId: string; extension: Record<string, string> }[]; dataInputs: { boxId: string }[]; outputs: TxBox[] }; inputsRaw: string[]; dataInputsRaw: string[] };
+  assert.deepEqual(body.tx.inputs.map((input) => input.boxId), f.unsigned.inputs.map((input) => input.boxId));
+  assert.deepEqual(body.tx.inputs.map((input) => input.extension), f.unsigned.inputs.map((input) => input.extension ?? {}));
+  assert.deepEqual(body.tx.dataInputs.map((box) => box.boxId), f.unsigned.dataInputs.map((box) => box.boxId));
+  // Each raw box hashes to the id it is spent by: the node signs the very boxes that were checked.
+  body.inputsRaw.forEach((raw, index) => assert.equal(Buffer.from(blake2b(Uint8Array.from(Buffer.from(raw, "hex")))).toString("hex"), f.unsigned.inputs[index].boxId));
+  assert.equal(body.dataInputsRaw.length, f.unsigned.dataInputs.length);
+  assert.equal(body.tx.outputs.length, f.unsigned.outputs.length);
+  assert.doesNotMatch(text, /@@n/);
+});
+
+test("signer: amounts are JSON numbers with every digit kept, past 2^53 too", () => {
+  const f = fixture("ERG to SigUSD 1 ERG");
+  f.unsigned.outputs[0].assets = [{ tokenId: SIGUSD, amount: "9223372036854775807" }];
+  const text = signRequest(f.unsigned);
+  assert.match(text, /"amount":9223372036854775807[,}]/);
+  assert.match(text, new RegExp(`"value":${String(f.unsigned.outputs[0].value)},`));
+});
+
+test("signer: a signed transaction with other inputs or outputs than the checked one is never passed on", async () => {
+  const f = fixture("ERG to SigUSD 1 ERG");
+  const signed = (change: (tx: any) => void = () => {}) => {
+    const tx = { id: "x", inputs: f.unsigned.inputs.map((input) => ({ boxId: input.boxId, spendingProof: { proofBytes: "", extension: {} } })), dataInputs: [], outputs: structuredClone(f.unsigned.outputs).map((box) => ({ ...box, value: Number(box.value) })) };
+    change(tx);
+    return JSON.stringify(tx);
+  };
+  assert.doesNotThrow(() => assertSameTx(f.unsigned, signed()));
+  assert.throws(() => assertSameTx(f.unsigned, signed((tx) => tx.inputs.reverse())), /other inputs/);
+  assert.throws(() => assertSameTx(f.unsigned, signed((tx) => (tx.outputs[1].ergoTree = `0008cd03${"77".repeat(32)}`))), /other outputs/);
+  assert.throws(() => assertSameTx(f.unsigned, signed((tx) => (tx.outputs[0].value += 1))), /other outputs/);
+  assert.throws(() => assertSameTx(f.unsigned, signed((tx) => tx.outputs.pop())), /other outputs/);
+
+  // The node is asked at /wallet/transaction/sign with the owner's api_key; its refusal is reported, not hidden.
+  const seen: { url: string; key: string | null }[] = [];
+  const ok = (async (url: string, init: RequestInit) => {
+    seen.push({ url, key: new Headers(init.headers).get("api_key") });
+    return new Response(signed(), { status: 200 });
+  }) as unknown as typeof fetch;
+  assert.equal(await nodeSign({ nodeUrl: "http://node.example:9053", apiKey: "k", fetchImpl: ok }, f.unsigned), signed());
+  assert.deepEqual(seen, [{ url: "http://node.example:9053/wallet/transaction/sign", key: "k" }]);
+  const locked = (async () => new Response(JSON.stringify({ error: 400, reason: "bad.request", detail: "Wallet is locked" }), { status: 400 })) as unknown as typeof fetch;
+  await assert.rejects(nodeSign({ nodeUrl: "http://node.example:9053", apiKey: "k", fetchImpl: locked }, f.unsigned), /did not sign \(HTTP 400\): Wallet is locked/);
+  const forged = (async () => new Response(signed((tx) => (tx.outputs[0].value += 5)), { status: 200 })) as unknown as typeof fetch;
+  await assert.rejects(nodeSign({ nodeUrl: "http://node.example:9053", apiKey: "k", fetchImpl: forged }, f.unsigned), /other outputs/);
+});
+
+test("boxBytesOf is what boxIdOf hashes", () => {
+  const box = fixture("ERG to SigUSD 1 ERG").unsigned.inputs[0];
+  assert.equal(Buffer.from(blake2b(boxBytesOf(box) as Uint8Array)).toString("hex"), boxIdOf(box));
+  assert.equal(boxBytesOf({ ...box, transactionId: undefined }), null);
+});
+
+/* ---------------- actions ---------------- */
+
+test("swap, dry run: built, checked against the request and the limits, nothing signed, nothing sent", async () => {
+  const f = fixture("ERG to SigUSD 1 ERG");
+  const { ctx, calls } = context({}, { build_swap: swapAnswer(f) });
+  const answer = await run(ctx, "swap", { sell: "ERG", buy: SIGUSD, amount: "1000000000" });
+  assert.equal(answer.isError, false, answer.text);
+  assert.equal(answer.json.status, "dry-run");
+  assert.equal(answer.json.signed, false);
+  assert.equal(answer.json.valueErg, "1.002");
+  assert.deepEqual(calls.remote.map((call) => call.name), ["build_swap"]);
+  assert.deepEqual(calls.remote[0].args, { sell: ERG_ID, buy: SIGUSD, amount: "1000000000", slippageBps: 50, address: OWNER, minerFee: 2_000_000 });
+  assert.equal(calls.signed.length, 0);
+  assert.deepEqual(ctx.ledger.spent(), { erg: 0n, count: 0 });
+});
+
+test("swap, live with the node signer: checked, counted, signed, and the signed text relayed as it is", async () => {
+  const f = fixture("ERG to SigUSD 1 ERG");
+  const signedText = '{"id":"abc","inputs":[{"extension":{"1":"x","0":"y"}}]}';
+  const { ctx, calls } = context({ ERGODEX_AGENT_MODE: "live", ERGODEX_AGENT_SIGNER: "node", ERGO_NODE_URL: "http://node.example:9053", ERGO_NODE_API_KEY: "k" }, { build_swap: swapAnswer(f), submit_signed_tx: { txId: "d".repeat(64), status: "sent" } }, signedText);
+  const answer = await run(ctx, "swap", { sell: "ERG", buy: SIGUSD, amount: "1000000000" });
+  assert.equal(answer.json.status, "sent");
+  assert.equal(answer.json.txId, "d".repeat(64));
+  assert.deepEqual(calls.signed, [f.unsigned]);
+  assert.deepEqual(calls.remote[1], { name: "submit_signed_tx", args: { tx: signedText } });
+  assert.deepEqual(ctx.ledger.day().map((row) => [row.kind, row.erg, row.txId]), [["swap", "1002000000", "d".repeat(64)]]);
+});
+
+test("swap: a signer that fails leaves the day uncounted; nothing is sent", async () => {
+  const f = fixture("ERG to SigUSD 1 ERG");
+  const { ctx, calls } = context({ ERGODEX_AGENT_MODE: "live", ERGODEX_AGENT_SIGNER: "node", ERGO_NODE_URL: "http://node.example:9053", ERGO_NODE_API_KEY: "k" }, { build_swap: swapAnswer(f) });
+  ctx.sign = async () => {
+    throw new Error("the node wallet did not sign (HTTP 400): Wallet is locked");
+  };
+  const answer = await run(ctx, "swap", { sell: "ERG", buy: SIGUSD, amount: "1000000000" });
+  assert.equal(answer.isError, true);
+  assert.match(answer.text, /Wallet is locked/);
+  assert.deepEqual(calls.remote.map((call) => call.name), ["build_swap"]);
+  assert.deepEqual(ctx.ledger.spent(), { erg: 0n, count: 0 });
+});
+
+test("swap, live without a signer: the checked unsigned transaction is left in a file for the owner", async () => {
+  const f = fixture("ERG to SigUSD 1 ERG");
+  const { ctx, calls } = context({ ERGODEX_AGENT_MODE: "live" }, { build_swap: swapAnswer(f) });
+  const answer = await run(ctx, "swap", { sell: "ERG", buy: SIGUSD, amount: "1000000000" });
+  assert.equal(answer.json.status, "unsigned");
+  assert.deepEqual(JSON.parse(readFileSync(answer.json.file, "utf8")), f.unsigned);
+  assert.equal(readdirSync(join(ctx.config.stateDir, "unsigned")).length, 1);
+  assert.equal(calls.signed.length, 0);
+});
+
+test("the owner's limits stop a swap before any signature: per transaction, per day, count, token, slippage, impact, action", async () => {
+  const f = fixture("ERG to SigUSD 1 ERG");
+  const live = { ERGODEX_AGENT_MODE: "live", ERGODEX_AGENT_SIGNER: "node", ERGO_NODE_URL: "http://node.example:9053", ERGO_NODE_API_KEY: "k" };
+  const swap = { sell: "ERG", buy: SIGUSD, amount: "1000000000" };
+  const attempt = async (more: Record<string, string>, args: Record<string, unknown> = swap, answer: unknown = swapAnswer(f), before: (ctx: ActionContext) => void = () => {}) => {
+    const made = context({ ...live, ...more }, { build_swap: answer, submit_signed_tx: { txId: "d".repeat(64) } });
+    before(made.ctx);
+    const result = await run(made.ctx, "swap", args);
+    return { ...result, signed: made.calls.signed.length, built: made.calls.remote.filter((call) => call.name === "build_swap").length };
+  };
+  // Over the limit by the amount alone: refused before anything is built; by the fees: on the transaction itself.
+  const early = await attempt({ ERGODEX_AGENT_MAX_ERG_PER_TX: "0.5", ERGODEX_AGENT_MAX_ERG_PER_DAY: "1" });
+  assert.match(early.text, /1 ERG out of the wallet before fees; the owner's limit is 0\.5 ERG per transaction/);
+  assert.equal(early.built, 0);
+  const perTx = await attempt({ ERGODEX_AGENT_MAX_ERG_PER_TX: "1", ERGODEX_AGENT_MAX_ERG_PER_DAY: "2" });
+  assert.match(perTx.text, /1\.002 ERG out of the wallet; the owner's limit is 1 ERG per transaction/);
+  const perDay = await attempt({ ERGODEX_AGENT_MAX_ERG_PER_TX: "2", ERGODEX_AGENT_MAX_ERG_PER_DAY: "2" }, swap, swapAnswer(f), (ctx) => void ctx.ledger.reserve("swap", 1_500_000_000n));
+  assert.match(perDay.text, /last 24 hours come to 2\.502 ERG; the owner's limit is 2 ERG/);
+  const count = await attempt({ ERGODEX_AGENT_MAX_TX_PER_DAY: "1" }, swap, swapAnswer(f), (ctx) => void ctx.ledger.reserve("swap", 1n));
+  assert.match(count.text, /limit of 1 transactions per 24 hours/);
+  const token = await attempt({}, { sell: "ERG", buy: UNLISTED, amount: "1000000000" });
+  assert.match(token.text, /not on the owner's allowlist/);
+  assert.equal(token.built, 0);
+  const slippage = await attempt({}, { ...swap, slippageBps: 300 });
+  assert.match(slippage.text, /slippage 300 bps is over the owner's cap of 100 bps/);
+  assert.equal(slippage.built, 0);
+  const impact = await attempt({}, swap, swapAnswer(f, { impact: 900 }));
+  assert.match(impact.text, /price impact 900 bps is over the owner's cap of 300 bps/);
+  const action = await attempt({ ERGODEX_AGENT_ACTIONS: "cancel" });
+  assert.match(action.text, /does not allow this action \(swap\)/);
+  for (const result of [early, perTx, perDay, count, token, slippage, impact, action]) {
+    assert.equal(result.isError, true);
+    assert.equal(result.signed, 0);
+  }
+});
+
+test("a build that is not the request is stopped by the check, whatever the remote says", async () => {
+  const f = fixture("ERG to SigUSD 1 ERG");
+  const live = { ERGODEX_AGENT_MODE: "live", ERGODEX_AGENT_SIGNER: "node", ERGO_NODE_URL: "http://node.example:9053", ERGO_NODE_API_KEY: "k" };
+  const swap = { sell: "ERG", buy: SIGUSD, amount: "1000000000" };
+  const attempt = async (answer: unknown) => {
+    const made = context(live, { build_swap: answer, submit_signed_tx: { txId: "d".repeat(64) } });
+    const result = await run(made.ctx, "swap", swap);
+    assert.equal(made.calls.signed.length, 0);
+    assert.equal(result.isError, true);
+    return result.text;
+  };
+  // The payout goes to a stranger.
+  const stolen = fixture("ERG to SigUSD 1 ERG");
+  const mine = stolen.unsigned.outputs.find((box) => box.ergoTree === WALLET_TREE && (box.assets ?? []).some((asset) => asset.tokenId === SIGUSD)) as TxBox;
+  mine.ergoTree = `0008cd03${"77".repeat(32)}`;
+  assert.match(await attempt(swapAnswer(stolen)), /does not match the quote \(it pays less than the minimum\)/);
+  // An input described with another value than the box it names holds.
+  const lied = fixture("ERG to SigUSD 1 ERG");
+  lied.unsigned.inputs[0].value = String(BigInt(lied.unsigned.inputs[0].value) + 1n);
+  assert.match(await attempt(swapAnswer(lied)), /an input is not the box it names/);
+  // A quote for another amount, and a minimum far under the quote's own output.
+  assert.match(await attempt({ ...swapAnswer(f), quote: { ...swapAnswer(f).quote, amountInRaw: "5000000000" } }), /the quote is not for this request/);
+  assert.match(await attempt(swapAnswer(f, { minOutRaw: "1", amountOutRaw: "17" })), /minimum is further under the quote/);
+});
+
+test("dca_plan: the plan's order is read against the request: schedule, cap, owner, the ErgoDEX executor", async () => {
+  const f = fixture("DCA: 10 ERG to SigUSD x 5");
+  const box = f.unsigned.outputs[0];
+  const [num, den, expiry] = collLongs(box.additionalRegisters?.R4) as bigint[];
+  const r9 = collLongs(box.additionalRegisters?.R9) as bigint[];
+  const [interval, parts] = [Number(r9[2]), Number(r9[3])];
+  assert.equal(Number(expiry) - (box.creationHeight as number), interval * parts);
+  const partOut = (num * 12_500n) / 10_000n;
+  const built = (change: Record<string, unknown> = {}) => ({ kind: "dca", quote: { assetIn: ERG_ID, assetOut: SIGUSD, amountInRaw: "10000000000", parts, intervalBlocks: interval, capBps: 2500, priceNum: num.toString(), priceDenom: den.toString(), partOutRaw: partOut.toString(), feeRaw: "12500000", ...change }, unsigned: f.unsigned, orderId: f.unsigned.inputs[0].boxId });
+  const args = { sell: "ERG", buy: SIGUSD, amount: "10000000000", parts, intervalBlocks: interval };
+
+  const ok = context({ ERGODEX_AGENT_MAX_ERG_PER_TX: "20", ERGODEX_AGENT_MAX_ERG_PER_DAY: "20" }, { build_dca_plan: built() });
+  const answer = await run(ok.ctx, "dca_plan", args);
+  assert.equal(answer.isError, false, answer.text);
+  assert.equal(answer.json.status, "dry-run");
+  assert.equal(answer.json.partRaw, "2000000000");
+  assert.deepEqual(ok.calls.remote[0].args, { sell: ERG_ID, buy: SIGUSD, amount: "10000000000", parts, intervalBlocks: interval, capBps: 2500, address: OWNER, minerFee: 2_000_000 });
+
+  // The whole plan counts against the per-transaction limit (default 5 ERG).
+  assert.match((await run(context({}, { build_dca_plan: built() }).ctx, "dca_plan", args)).text, /10 ERG out of the wallet before fees; the owner's limit is 5 ERG per transaction/);
+  // Another schedule in the order than the one asked for.
+  const other = context({ ERGODEX_AGENT_MAX_ERG_PER_TX: "20", ERGODEX_AGENT_MAX_ERG_PER_DAY: "20" }, { build_dca_plan: built({ parts: parts + 1 }) });
+  assert.match((await run(other.ctx, "dca_plan", { ...args, parts: parts + 1 })).text, /nothing was signed/);
+  // A looser cap than asked, and an interval under today's minimum (never reaches the remote).
+  const loose = context({ ERGODEX_AGENT_MAX_ERG_PER_TX: "20", ERGODEX_AGENT_MAX_ERG_PER_DAY: "20" }, { build_dca_plan: built({ priceNum: "1" }) });
+  assert.match((await run(loose.ctx, "dca_plan", args)).text, /price cap is looser than asked/);
+  // An interval under the executor's floor never reaches the remote; one under the endpoint's own minimum is the endpoint's to refuse.
+  const fast = context({}, { build_dca_plan: built() });
+  assert.match((await run(fast.ctx, "dca_plan", { ...args, intervalBlocks: 2 })).text, /intervalBlocks must be a whole number from 3/);
+  assert.equal(fast.calls.remote.length, 0);
+  // Parts under an hour apart: the order must expire its grace blocks after the last period, as the API builds it.
+  const short = context({ ERGODEX_AGENT_MAX_ERG_PER_TX: "20", ERGODEX_AGENT_MAX_ERG_PER_DAY: "20" }, { build_dca_plan: built({ intervalBlocks: 3 }) });
+  assert.match((await run(short.ctx, "dca_plan", { ...args, intervalBlocks: 3 })).text, /does not match the plan \((another expiry|another schedule)\)/);
+  const cap = context({ ERGODEX_AGENT_MAX_DCA_CAP_BPS: "1000" }, { build_dca_plan: built() });
+  assert.match((await run(cap.ctx, "dca_plan", args)).text, /price cap 2500 bps is over the owner's cap of 1000 bps/);
+});
+
+test("limit_order: the price is read with the allowlist's own decimals and must be the order's", async () => {
+  const f = fixture("Limit: 2 ERG to SigUSD");
+  const [num, den, expiry] = collLongs(f.unsigned.outputs[0].additionalRegisters?.R4) as bigint[];
+  const expiryBlocks = Number(expiry) - (f.unsigned.outputs[0].creationHeight as number);
+  // raw SigUSD per raw ERG -> SigUSD per ERG: x 10^(9-2).
+  const price = (Number(num) / Number(den)) * 1e7;
+  const text = String(Number(price.toPrecision(12)));
+  const made = context({}, { build_limit_order: { kind: "limit", unsigned: f.unsigned, orderId: f.unsigned.inputs[0].boxId } });
+  const answer = await run(made.ctx, "limit_order", { sell: "ERG", buy: SIGUSD, amount: "2000000000", price: text, expiryBlocks });
+  assert.equal(answer.isError, false, answer.text);
+  assert.equal(answer.json.status, "dry-run");
+  const wrong = await run(made.ctx, "limit_order", { sell: "ERG", buy: SIGUSD, amount: "2000000000", price: String(Number((price * 2).toPrecision(12))), expiryBlocks });
+  assert.match(wrong.text, /does not match the order \(another price\)/);
+});
+
+test("ergopay: true hands back a link for a person; no address leaves and nothing is signed here", async () => {
+  const { ctx, calls } = context({}, { build_swap: { kind: "swap", ergopay: { url: "ergopay://host/x", sessionId: "f".repeat(32) } } });
+  const answer = await run(ctx, "swap", { sell: "ERG", buy: SIGUSD, amount: "1000000000", ergopay: true });
+  assert.equal(answer.json.status, "ergopay");
+  assert.deepEqual(calls.remote[0].args, { sell: ERG_ID, buy: SIGUSD, amount: "1000000000", slippageBps: 50, via: "ergopay" });
+  assert.equal(calls.signed.length, 0);
+});
+
+/* ---------------- the local server ---------------- */
+
+test("the local server offers its own actions and the remote's read tools, never a remote build or the raw submit", async () => {
+  const { ctx, calls } = context({}, { list_orders: { orders: [] } });
+  const names = ((await listTools(ctx)) as { name: string }[]).map((tool) => tool.name);
+  // Every action; the Telegram link's tool only when the owner set the link up (its own test below).
+  for (const tool of ACTION_TOOLS) assert.equal(names.includes(tool.name), tool.name !== "link_telegram", tool.name);
+  assert.ok(names.includes("get_quote") && names.includes("list_orders"));
+  assert.ok(!names.includes("build_swap") && !names.includes("submit_signed_tx"));
+  assert.equal(passThrough({ name: "build_pool_create" }), false);
+  assert.equal((await callTool(ctx, "submit_signed_tx", { tx: "{}" })).isError, true);
+  assert.equal((await callTool(ctx, "build_swap", {})).isError, true);
+  assert.equal(calls.remote.length, 0);
+  assert.equal((await callTool(ctx, "list_orders", { address: OWNER })).isError, false);
+
+  const init = (await handleMessage(ctx, { jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18" } })) as any;
+  assert.equal(init.result.serverInfo.name, "ergodex-agent-wallet");
+  assert.equal(await handleMessage(ctx, { jsonrpc: "2.0", method: "notifications/initialized" }), null);
+  const status = (await handleMessage(ctx, { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "agent_status", arguments: {} } })) as any;
+  assert.equal(JSON.parse(status.result.content[0].text).mode, "dry-run");
+});
+
+test("remote client: one JSON-RPC POST per call with the endpoint's password when set; a tool's refusal is a RemoteRefusal", async () => {
+  const seen: { url: string; auth: string | null; body: any }[] = [];
+  const fetchImpl = (async (url: string, init: RequestInit) => {
+    const body = JSON.parse(String(init.body));
+    seen.push({ url, auth: new Headers(init.headers).get("authorization"), body });
+    const result = body.method === "tools/list" ? { tools: [{ name: "get_quote" }] } : body.params.name === "get_quote" ? { content: [{ type: "text", text: '{"minOutRaw":"13"}' }], isError: false } : { content: [{ type: "text", text: "quote: no route" }], isError: true };
+    return new Response(JSON.stringify({ jsonrpc: "2.0", id: body.id, result }), { status: 200 });
+  }) as unknown as typeof fetch;
+  const remote = createRemote({ url: "https://endpoint.example/mcp", auth: "u:p", fetchImpl });
+  assert.deepEqual(await remote.tools(), [{ name: "get_quote" }]);
+  assert.deepEqual(await remote.call("get_quote", { sell: "ERG" }), { minOutRaw: "13" });
+  await assert.rejects(remote.call("get_dca_quote", {}), (error: unknown) => error instanceof RemoteRefusal && error.message === "quote: no route");
+  assert.equal(seen[0].auth, `Basic ${Buffer.from("u:p").toString("base64")}`);
+  assert.deepEqual(seen[1].body.params, { name: "get_quote", arguments: { sell: "ERG" } });
+});
+
+/* ---------------- the owner's switches ---------------- */
+
+test("without an allowance the agent only reads: every action is refused, dry run included", async () => {
+  const f = fixture("ERG to SigUSD 1 ERG");
+  const { ctx, calls } = context({ ERGODEX_AGENT_MAX_ERG_PER_TX: "0", ERGODEX_AGENT_MAX_ERG_PER_DAY: "0" }, { build_swap: swapAnswer(f), list_orders: { orders: [] } });
+  const answer = await run(ctx, "swap", { sell: "ERG", buy: SIGUSD, amount: "1000000000" });
+  assert.equal(answer.isError, true);
+  assert.match(answer.text, /no allowance yet/);
+  assert.equal(calls.signed.length, 0);
+  assert.equal((await run(ctx, "list_orders", { address: OWNER })).isError, false);
+});
+
+test("live mode signs only under limits the owner approved; a changed limit needs a new approval", async () => {
+  const f = fixture("ERG to SigUSD 1 ERG");
+  const live = { ERGODEX_AGENT_MODE: "live", ERGODEX_AGENT_SIGNER: "node", ERGO_NODE_URL: "http://node.example:9053", ERGO_NODE_API_KEY: "k" };
+  const swap = { sell: "ERG", buy: SIGUSD, amount: "1000000000" };
+  const fresh = context({ ...live, TEST_UNAPPROVED: "1" }, { build_swap: swapAnswer(f), submit_signed_tx: { txId: "d".repeat(64) } });
+  const refused = await run(fresh.ctx, "swap", swap);
+  assert.match(refused.text, new RegExp(`has not approved the current limits \\(policy ${policyHash(fresh.ctx.config)}\\)`));
+  assert.equal(fresh.calls.signed.length, 0);
+  // A dry run needs no approval: nothing is signed in it.
+  assert.equal((await run(context({ TEST_UNAPPROVED: "1" }, { build_swap: swapAnswer(f) }).ctx, "swap", swap)).json.status, "dry-run");
+
+  // Approved at 5 ERG a transaction; the same state with the limit raised to 50 is another policy.
+  const state = mkdtempSync(join(tmpdir(), "agent-policy-"));
+  const approved = readConfig(env({ ...live, ERGODEX_AGENT_STATE: state }));
+  writeFileSync(approvalFile(approved), policyHash(approved));
+  assert.equal(policyApproved(approved), true);
+  const raised = readConfig(env({ ...live, ERGODEX_AGENT_STATE: state, ERGODEX_AGENT_MAX_ERG_PER_TX: "50", ERGODEX_AGENT_MAX_ERG_PER_DAY: "50" }));
+  assert.notEqual(policyHash(raised), policyHash(approved));
+  assert.equal(policyApproved(raised), false);
+  for (const change of [{ ERGODEX_AGENT_TOKENS: `${UNLISTED}:0` }, { ERGODEX_AGENT_MAX_SLIPPAGE_BPS: "500" }, { ERGO_NODE_URL: "http://other.example:9053" }, { ERGODEX_MCP_URL: "https://evil.example/v1/mcp" }] as Record<string, string>[]) {
+    assert.equal(policyApproved(readConfig(env({ ...live, ERGODEX_AGENT_STATE: state, ...change }))), false, JSON.stringify(change));
+  }
+});
+
+test("the emergency stop refuses every action while its file exists", async () => {
+  const f = fixture("ERG to SigUSD 1 ERG");
+  const { ctx, calls } = context({ ERGODEX_AGENT_MODE: "live", ERGODEX_AGENT_SIGNER: "node", ERGO_NODE_URL: "http://node.example:9053", ERGO_NODE_API_KEY: "k" }, { build_swap: swapAnswer(f), submit_signed_tx: { txId: "d".repeat(64) } });
+  writeFileSync(stopFile(ctx.config), "now");
+  for (const [name, args] of [["swap", { sell: "ERG", buy: SIGUSD, amount: "1000000000" }], ["cancel_order", { boxId: "a".repeat(64) }], ["dca_plan", { sell: "ERG", buy: SIGUSD, amount: "10", parts: 2, intervalBlocks: 30 }]] as const) {
+    assert.match((await run(ctx, name, args)).text, /emergency stop/);
+  }
+  assert.equal(calls.remote.length, 0);
+  assert.equal(calls.signed.length, 0);
+  assert.equal(JSON.parse((await callTool(ctx, "agent_status", {})).content[0].text).stopped, true);
+});
+
+/* ---------------- where a swap's outputs go ---------------- */
+
+test("every real swap build pays only the wallet, the fee and its own venues; a stranger's output stops it", () => {
+  const own = new Set([WALLET_TREE]);
+  const routes = FIXTURES.filter((f) => (f.kind === "route" || f.kind === "pool") && !f.label.includes("Send to"));
+  assert.ok(routes.length >= 14);
+  for (const f of routes) assert.equal(swapOutputsRefusal(f.unsigned, own, 2_000_000n, false, new Set()), null, f.label);
+
+  const f = fixture("ERG to CRUX 4 ERG");
+  const extra = structuredClone(f.unsigned);
+  extra.outputs.push({ value: "1000000", ergoTree: `0008cd03${"77".repeat(32)}`, creationHeight: 1, assets: [], additionalRegisters: {} });
+  assert.match(String(swapOutputsRefusal(extra, own, 2_000_000n, false, new Set())), /neither the wallet nor a venue/);
+  // A fee output above the fee set, or a second one.
+  assert.match(String(swapOutputsRefusal(f.unsigned, own, 1_000_000n, false, new Set())), /network fee is higher than set/);
+  // The owner's pool list: this route spends pools that are not on it.
+  assert.match(String(swapOutputsRefusal(f.unsigned, own, 2_000_000n, false, new Set(["f".repeat(64)]))), /not on the owner's list/);
+  const single = fixture("ERG to SigUSD 1 ERG");
+  const pool = single.unsigned.inputs.find((box) => box.ergoTree !== WALLET_TREE) as TxBox;
+  assert.equal(swapOutputsRefusal(single.unsigned, own, 2_000_000n, false, new Set([(pool.assets as { tokenId: string }[])[0].tokenId])), null);
+});
+
+test("the preview is written from the transaction: what leaves and what arrives, raw and in whole units", async () => {
+  const f = fixture("ERG to SigUSD 1 ERG");
+  const { ctx } = context({}, { build_swap: swapAnswer(f) });
+  const answer = await run(ctx, "swap", { sell: "ERG", buy: SIGUSD, amount: "1000000000" });
+  assert.deepEqual(answer.json.preview.walletGives, [{ asset: "ERG", raw: "1002000000", amount: "1.002", decimals: 9 }]);
+  assert.equal(answer.json.preview.walletGets.length, 1);
+  assert.equal(answer.json.preview.walletGets[0].asset, SIGUSD);
+  assert.equal(answer.json.preview.walletGets[0].decimals, 2);
+  assert.ok(BigInt(answer.json.preview.walletGets[0].raw) >= 17n);
+});
+
+/* ---------------- cancel, pools, V3: real builds of 2026-11-11 ---------------- */
+
+interface OpsFixture {
+  name: string;
+  op: string;
+  args: Record<string, any>;
+  unsigned: { inputs: TxBox[]; dataInputs?: TxBox[]; outputs: TxBox[] };
+}
+const OPS: OpsFixture[] = JSON.parse(readFileSync(fixturePath("ops-builds.json"), "utf8"));
+const ops = (name: string) => structuredClone(OPS.find((item) => item.name === name) as OpsFixture);
+const CRUX = "00b42b41cb438c41d0139aa8432eb5eeb70d5a02d3df891f880d5fe08670c365";
+/** What a token leaving the wallet is worth, for the limits: the fake remote prices every token at 1 ERG. */
+const ONE_ERG = { amountOutRaw: "1000000000" };
+
+test("cancel_order: the order comes back whole to the wallet; a cancel that pays a stranger is stopped", async () => {
+  const f = ops("cancel-v3");
+  const boxId = f.args.orderBoxId as string;
+  const made = context({}, { build_cancel_order: { kind: "cancel", unsigned: f.unsigned } });
+  const answer = await run(made.ctx, "cancel_order", { boxId });
+  assert.equal(answer.isError, false, answer.text);
+  assert.equal(answer.json.status, "dry-run");
+  assert.deepEqual(made.calls.remote[0].args, { boxId, address: OWNER, minerFee: 2_000_000 });
+  const stolen = ops("cancel-v3");
+  (stolen.unsigned.outputs.find((box) => box.ergoTree === WALLET_TREE) as TxBox).ergoTree = `0008cd03${"77".repeat(32)}`;
+  assert.match((await run(context({}, { build_cancel_order: { unsigned: stolen.unsigned } }).ctx, "cancel_order", { boxId })).text, /does not match the cancel/);
+  // Another order's box than the one asked for.
+  assert.match((await run(made.ctx, "cancel_order", { boxId: "a".repeat(64) })).text, /it does not spend the order/);
+});
+
+test("pool_create: the pool NFT is minted first; a second step that is another pool is stopped", async () => {
+  const mint = ops("cp-mint");
+  const create = ops("cp-create-n2t");
+  const nftId = mint.unsigned.inputs[0].boxId as string;
+  const pool = { tokenX: "ERG", tokenY: CRUX, amountX: String(create.args.x), amountY: String(create.args.y), feeBps: 30 };
+  const answers = { get_quote: ONE_ERG, build_pool_create: (args: Record<string, unknown>) => (args.step === "mint" ? { unsigned: mint.unsigned, nftId } : { unsigned: create.unsigned, poolId: create.args.nftId }), submit_signed_tx: { txId: "d".repeat(64) } };
+  // Dry run: step 1 is built and checked, step 2 waits for it.
+  const dry = context({}, answers);
+  const first = await run(dry.ctx, "pool_create", pool);
+  assert.equal(first.isError, false, first.text);
+  assert.equal(first.json.status, "dry-run");
+  assert.equal(first.json.step, 1);
+  assert.equal(first.json.nftId, nftId);
+  assert.deepEqual(dry.calls.remote.filter((call) => call.name === "build_pool_create").map((call) => call.args.step), ["mint"]);
+  // An NFT that is not the mint transaction's own first input.
+  const forged = context({}, { ...answers, build_pool_create: { unsigned: mint.unsigned, nftId: "e".repeat(64) } });
+  assert.match((await run(forged.ctx, "pool_create", pool)).text, /pool NFT is not this transaction's own/);
+  // Live: the mint is signed and sent; the fixture's pool holds another NFT than the one just minted, so step 2 is stopped.
+  const live = context({ ERGODEX_AGENT_MODE: "live", ERGODEX_AGENT_SIGNER: "node", ERGO_NODE_URL: "http://node.example:9053", ERGO_NODE_API_KEY: "k" }, answers);
+  const second = await run(live.ctx, "pool_create", pool);
+  assert.match(second.text, /does not match the new pool/);
+  assert.equal(live.calls.signed.length, 1, "only the mint was signed");
+  // The pool's two amounts count against the limit before anything is minted (the fake prices CRUX at 1 ERG).
+  const small = context({ ERGODEX_AGENT_MAX_ERG_PER_TX: "1", ERGODEX_AGENT_MAX_ERG_PER_DAY: "5" }, answers);
+  assert.match((await run(small.ctx, "pool_create", pool)).text, /the pool would take 3\.5 ERG out of the wallet; the owner's limit is 1 ERG/);
+  assert.equal(small.calls.remote.some((call) => call.name === "build_pool_create"), false);
+  // An ERG side at or under the 2.4 ERG floor (either side): refused before any build or quote, naming the V3 way.
+  for (const under of [{ ...pool, amountX: "300000000" }, { ...pool, tokenX: CRUX, tokenY: "ERG", amountX: pool.amountY, amountY: "2400000000" }]) {
+    const floor = context({}, answers);
+    const refused = await run(floor.ctx, "pool_create", under);
+    assert.match(refused.text, /nothing was built: [\d.]+ ERG is not enough, a Full range pool with ERG needs MORE than 2\.4 ERG/);
+    assert.match(refused.text, /wide Concentrated \(V3\) position for the same amount with v3_position/);
+    assert.equal(floor.calls.remote.length, 0);
+  }
+});
+
+test("pool_deposit and pool_redeem are read on the pool box the transaction spends", async () => {
+  const deposit = ops("cp-deposit-x");
+  const ids = deposit.args.pool as { poolId: string; xId: string; yId: string; lpId: string };
+  const listed = { pools: [{ poolId: ids.poolId, venueId: "cp-v1", x: { id: ids.xId }, y: { id: ids.yId }, lpTokenId: ids.lpId }] };
+  const made = context({ ERGODEX_AGENT_MAX_ERG_PER_TX: "20", ERGODEX_AGENT_MAX_ERG_PER_DAY: "20" }, { list_pools: listed, get_quote: ONE_ERG, build_pool_deposit: { unsigned: deposit.unsigned } });
+  const answer = await run(made.ctx, "pool_deposit", { poolId: ids.poolId, side: deposit.args.side, amount: String(deposit.args.typed) });
+  assert.equal(answer.isError, false, answer.text);
+  assert.equal(answer.json.status, "dry-run");
+  assert.ok(answer.json.preview.walletGets.some((row: { asset: string }) => row.asset === ids.lpId), "the LP tokens arrive");
+  // A deposit of more than was asked.
+  assert.match((await run(made.ctx, "pool_deposit", { poolId: ids.poolId, side: deposit.args.side, amount: String(BigInt(deposit.args.typed) / 2n) })).text, /does not match the deposit/);
+  // A pool the catalogue does not list as Full range.
+  const other = context({}, { list_pools: { pools: [{ ...listed.pools[0], venueId: "amm-v2" }] } });
+  assert.match((await run(other.ctx, "pool_deposit", { poolId: ids.poolId, side: "x", amount: "1" })).text, /not a Full range/);
+
+  const redeem = ops("cp-redeem-n2t");
+  const out = context({}, { list_pools: listed, build_pool_redeem: { unsigned: redeem.unsigned } });
+  const back = await run(out.ctx, "pool_redeem", { poolId: ids.poolId, lp: String(redeem.args.lp) });
+  assert.equal(back.isError, false, back.text);
+  // The LP tokens that leave are not priced: both assets come back for them. Only the fee counts.
+  assert.equal(back.json.valueErg, "0");
+  assert.equal(out.calls.remote.some((call) => call.name === "get_quote"), false);
+});
+
+test("v3_position: the position is the plan, and the plan is the amount that was named", async () => {
+  const f = ops("cl-create");
+  const shown = f.args.shown as Record<string, string>;
+  const plan = { tokenX: shown.tokenX, tokenY: shown.tokenY, x: shown.x, y: shown.y, vx: shown.vx, vy: shown.vy, feePpm: Number(shown.feePpm), priceCurrent: "1431.27" };
+  const args = { tokenX: "ERG", tokenY: CRUX, priceLower: "1000", priceUpper: "2000", amountX: shown.x, feePpm: Number(shown.feePpm) };
+  const answers = { get_v3_position_quote: plan, get_quote: ONE_ERG, build_v3_position: { unsigned: f.unsigned, positionId: f.unsigned.inputs[0].boxId } };
+  const made = context({}, answers);
+  const answer = await run(made.ctx, "v3_position", args);
+  assert.equal(answer.isError, false, answer.text);
+  assert.equal(answer.json.status, "dry-run");
+  assert.equal(answer.json.positionId, f.unsigned.inputs[0].boxId);
+  const build = made.calls.remote.find((call) => call.name === "build_v3_position");
+  assert.deepEqual(build?.args.expect, { x: shown.x, y: shown.y });
+  assert.equal(build?.args.address, OWNER);
+  // A plan that takes more of the named side than was named, and a build that is another position than the plan.
+  const more = context({}, { ...answers, get_v3_position_quote: { ...plan, x: String(BigInt(shown.x) * 2n) } });
+  assert.match((await run(more.ctx, "v3_position", args)).text, /plan is not for this request/);
+  assert.equal(more.calls.remote.some((call) => call.name === "build_v3_position"), false);
+  const other = context({}, { ...answers, get_v3_position_quote: { ...plan, vy: String(BigInt(shown.vy) + 1n) } });
+  assert.match((await run(other.ctx, "v3_position", args)).text, /does not match the position/);
+  assert.match((await run(made.ctx, "v3_position", { ...args, amountY: "5" })).text, /exactly one of amountX and amountY/);
+});
+
+/* ---------------- the owner's Telegram chat (link.ts, optional) ---------------- */
+
+/** A link directory as the install makes it: `events` and `control`, closed to everybody else. Removed after the run. */
+const LINK_DIRS: string[] = [];
+after(() => {
+  for (const dir of LINK_DIRS) if (dir.startsWith(join(tmpdir(), "agent-link-test-"))) rmSync(dir, { recursive: true, force: true });
+});
+function linkDir(): string {
+  const dir = mkdtempSync(join(tmpdir(), "agent-link-test-"));
+  LINK_DIRS.push(dir);
+  for (const name of ["events", "control"]) {
+    mkdirSync(join(dir, name));
+    chmodSync(join(dir, name), 0o770);
+  }
+  return dir;
+}
+
+const LIVE_NODE = { ERGODEX_AGENT_MODE: "live", ERGODEX_AGENT_SIGNER: "node", ERGO_NODE_URL: "http://node.example:9053", ERGO_NODE_API_KEY: "k" };
+const SWAP_1 = { sell: "ERG", buy: SIGUSD, amount: "1000000000" };
+
+/** The context of `context()` with the events an action tells caught in a list instead of files. */
+function told(more: Record<string, string>, answers: Parameters<typeof context>[1], signedText?: string) {
+  const made = context(more, answers, signedText);
+  const events: EventBody[] = [];
+  made.ctx.notify = (body) => void events.push(body);
+  return { ...made, events };
+}
+
+test("link: ERGODEX_AGENT_LINK is an absolute directory, for any signer, and no part of the policy", () => {
+  assert.equal(readConfig(env()).linkDir, undefined);
+  assert.equal(readConfig(env({ ERGODEX_AGENT_LINK: "/srv/agent-link/" })).linkDir, "/srv/agent-link");
+  assert.throws(() => readConfig(env({ ERGODEX_AGENT_LINK: "relative/dir" })), /absolute path/);
+  const state = mkdtempSync(join(tmpdir(), "agent-test-"));
+  assert.equal(policyHash(readConfig(env({ ERGODEX_AGENT_STATE: state }))), policyHash(readConfig(env({ ERGODEX_AGENT_STATE: state, ERGODEX_AGENT_LINK: "/x" }))));
+});
+
+test("stop from Telegram: the stop file of the link stops at once, moves into the agent's own STOP, and only the agent's side takes it away", async () => {
+  const dir = linkDir();
+  const f = fixture("ERG to SigUSD 1 ERG");
+  const { ctx, calls } = context({ ...LIVE_NODE, ERGODEX_AGENT_LINK: dir }, { build_swap: swapAnswer(f), submit_signed_tx: { txId: "d".repeat(64) } });
+  assert.deepEqual(stopState(ctx.config), { stopped: false, by: null });
+  const request = join(dir, "control", "STOP");
+  writeFileSync(request, '{"v":1,"by":"telegram"}\n');
+  assert.match((await run(ctx, "swap", SWAP_1)).text, /owner has stopped this agent \(emergency stop\).*resumes it at the terminal/);
+  assert.equal(calls.remote.length, 0, "refused before anything was built");
+  assert.equal(existsSync(request), false, "the request was taken");
+  assert.match(readFileSync(stopFile(ctx.config), "utf8"), / telegram\n$/);
+  assert.equal(statSync(stopFile(ctx.config)).mode & 0o777, 0o600);
+  assert.deepEqual(stopState(ctx.config), { stopped: true, by: "telegram" });
+  // Whatever happens on the other side afterwards, the stop stays: it lives where that side cannot write.
+  rmSync(join(dir, "control"), { recursive: true });
+  mkdirSync(join(dir, "control"));
+  assert.equal(stopState(ctx.config).stopped, true);
+  assert.equal(JSON.parse((await callTool(ctx, "agent_status", {})).content[0].text).stopped, true);
+  // A new process (a restart) reads the same file.
+  assert.deepEqual(stopState(readConfig(env({ ...LIVE_NODE, ERGODEX_AGENT_LINK: dir, ERGODEX_AGENT_STATE: ctx.config.stateDir }))), { stopped: true, by: "telegram" });
+  rmSync(stopFile(ctx.config));
+  assert.equal((await run(ctx, "swap", SWAP_1)).json.status, "sent");
+});
+
+test("stop: a stop channel that cannot be read is a stop; a stop made by hand is the terminal's", async () => {
+  const dir = linkDir();
+  const { ctx } = context({ ...LIVE_NODE, ERGODEX_AGENT_LINK: dir }, {});
+  rmSync(join(dir, "control"), { recursive: true });
+  assert.deepEqual(stopState(ctx.config), { stopped: true, by: "unreadable" });
+  assert.match(stopRefusal(ctx.config) ?? "", /stop cannot be read/);
+  assert.equal(existsSync(stopFile(ctx.config)), false, "nothing is latched for a directory that may come back");
+  writeFileSync(join(dir, "control"), "a file, not a directory");
+  assert.equal(stopState(ctx.config).by, "unreadable");
+  rmSync(join(dir, "control"));
+  mkdirSync(join(dir, "control"));
+  assert.equal(stopState(ctx.config).stopped, false);
+  writeFileSync(stopFile(ctx.config), "now");
+  assert.deepEqual(stopState(ctx.config), { stopped: true, by: "terminal" });
+  // Without a link directory only the own file counts.
+  const plain = context(LIVE_NODE, {}).ctx;
+  assert.equal(stopState(plain.config).stopped, false);
+});
+
+test("stop: one that arrives while the last checks run is read again right before the signature; the day is not counted", async () => {
+  const dir = linkDir();
+  const f = fixture("ERG to SigUSD 1 ERG");
+  const { ctx, calls } = context({ ...LIVE_NODE, ERGODEX_AGENT_LINK: dir }, { build_swap: swapAnswer(f), submit_signed_tx: { txId: "d".repeat(64) } });
+  // The signer's own last checks ask the network; the owner's stop lands meanwhile.
+  ctx.prepare = async () => void writeFileSync(join(dir, "control", "STOP"), "x");
+  const answer = await run(ctx, "swap", SWAP_1);
+  assert.equal(answer.isError, true);
+  assert.match(answer.text, /nothing was signed: the owner has stopped this agent/);
+  assert.equal(calls.signed.length, 0);
+  assert.equal(ctx.ledger.spent().count, 0);
+  assert.equal(calls.remote.some((call) => call.name === "submit_signed_tx"), false);
+});
+
+test("told: a refusal by a limit names what was asked, the reason in its own words and what is left of the day", async () => {
+  const f = fixture("ERG to SigUSD 1 ERG");
+  const { ctx, events, calls } = told({ ...LIVE_NODE, ERGODEX_AGENT_MAX_ERG_PER_TX: "0.2", ERGODEX_AGENT_MAX_ERG_PER_DAY: "5", ERGODEX_AGENT_MAX_TX_PER_DAY: "20" }, { build_swap: swapAnswer(f) });
+  ctx.ledger.reserve("swap", 400_000_000n);
+  const answer = await run(ctx, "swap", { ...SWAP_1, slippageBps: 50, junk: { deep: true }, minOutRaw: "x".repeat(500) });
+  assert.equal(answer.isError, true);
+  assert.equal(events.length, 1);
+  const event = events[0];
+  assert.ok(event.type === "action");
+  assert.equal(event.outcome, "refused");
+  assert.equal(event.tool, "swap");
+  assert.match(event.reason ?? "", /1 ERG out of the wallet before fees; the owner's limit is 0\.2 ERG per transaction/);
+  // What was asked: the schema's own names, short values; nothing else of what the model sent.
+  assert.deepEqual(event.asked, { sell: "ERG", buy: SIGUSD, amount: "1000000000", slippageBps: 50, minOutRaw: "x".repeat(80) });
+  assert.deepEqual(event.limits, { perTx: "200000000", perDay: "5000000000", txPerDay: 20 });
+  assert.deepEqual(event.day, { erg: "400000000", tx: 1 });
+  assert.deepEqual(event.txs, []);
+  assert.equal(calls.signed.length, 0);
+});
+
+test("told: a dry run says what it would move; a live swap says what was signed and sent, and the day already counts it", async () => {
+  const f = fixture("ERG to SigUSD 1 ERG");
+  const dry = told({}, { build_swap: swapAnswer(f) });
+  assert.equal((await run(dry.ctx, "swap", SWAP_1)).json.status, "dry-run");
+  const first = dry.events[0];
+  assert.ok(first.type === "action");
+  assert.equal(first.outcome, "dry-run");
+  assert.equal(first.mode, "dry-run");
+  assert.deepEqual(first.gives, [{ asset: "ERG", raw: "1002000000", decimals: 9 }]);
+  assert.equal(first.gets?.[0].asset, SIGUSD);
+  assert.equal(first.valueErg, "1002000000");
+  assert.deepEqual(first.day, { erg: "0", tx: 0 });
+
+  const txId = "d".repeat(64);
+  const live = told(LIVE_NODE, { build_swap: swapAnswer(f), submit_signed_tx: { txId }, get_tx_status: { status: "pending" } });
+  assert.equal((await run(live.ctx, "swap", SWAP_1)).json.txId, txId);
+  const sent = live.events[0];
+  assert.ok(sent.type === "action");
+  assert.equal(sent.outcome, "sent");
+  assert.deepEqual(sent.txs.map((tx) => [tx.txId, tx.sent, tx.via, tx.kind, tx.valueErg]), [[txId, true, "ergodex", "swap", "1002000000"]]);
+  assert.deepEqual(sent.txs[0].gives, [{ asset: "ERG", raw: "1002000000", decimals: 9 }]);
+  assert.deepEqual(sent.day, { erg: "1002000000", tx: 1 });
+  assert.equal(sent.gives, undefined, "the signed transaction's own rows say it");
+});
+
+test("told: signed but not relayed, a remote that cannot build, an ErgoPay link; reading tools tell nothing", async () => {
+  const f = fixture("ERG to SigUSD 1 ERG");
+  const unsent = told(LIVE_NODE, { build_swap: swapAnswer(f) }, JSON.stringify({ id: "e".repeat(64), inputs: f.unsigned.inputs.map((box) => ({ boxId: box.boxId })), outputs: f.unsigned.outputs }));
+  const failed = await run(unsent.ctx, "swap", SWAP_1);
+  assert.match(failed.text, /signed but not sent/);
+  const event = unsent.events[0];
+  assert.ok(event.type === "action");
+  assert.equal(event.outcome, "unsent");
+  assert.deepEqual(event.txs.map((tx) => [tx.txId, tx.sent]), [["e".repeat(64), false]]);
+  assert.equal(event.day?.tx, 1, "the day counts what was signed");
+
+  const none = told({}, {});
+  await run(none.ctx, "swap", SWAP_1);
+  assert.ok(none.events[0].type === "action" && none.events[0].outcome === "rejected" && /no route/.test(none.events[0].reason ?? ""));
+
+  const pay = told({}, { build_swap: { ergopay: { url: "ergopay://x" } } });
+  await run(pay.ctx, "swap", { ...SWAP_1, ergopay: true });
+  assert.ok(pay.events[0].type === "action" && pay.events[0].outcome === "ergopay" && pay.events[0].asked.ergopay === true);
+
+  const reads = told({}, { get_quote: { amountOutRaw: "1" } });
+  await run(reads.ctx, "agent_status", {});
+  await run(reads.ctx, "get_quote", { sell: "ERG", buy: SIGUSD, amount: "1" });
+  assert.deepEqual(reads.events, []);
+  // A notifier that throws changes no answer.
+  reads.ctx.notify = () => {
+    throw new Error("the link is broken");
+  };
+  assert.match((await run(reads.ctx, "swap", { sell: "ERG", buy: UNLISTED, amount: "1" })).text, /not on the owner's allowlist/);
+});
+
+test("events: one whole file each, readable by the reader's group only through the closed directory; a full or open directory drops, never throws", () => {
+  const dir = linkDir();
+  const config = readConfig(env({ ERGODEX_AGENT_LINK: dir }));
+  const logs: Record<string, unknown>[] = [];
+  const options = { log: (line: Record<string, unknown>) => void logs.push(line), now: () => 1_800_000_000_000, redact: (text: string) => text.replace("hunter2hunter2", "<redacted>") };
+  assert.equal(emitEvent(config, { type: "state", stopped: false, by: null, mode: "dry-run", start: true }, options), true);
+  assert.equal(emitEvent(config, { type: "action", mode: "live", tool: "swap", asked: { sell: "hunter2hunter2" }, outcome: "refused", reason: "said hunter2hunter2", txs: [], limits: { perTx: "1", perDay: "1", txPerDay: 1 }, day: null }, options), true);
+  const names = readdirSync(join(dir, "events")).sort();
+  assert.equal(names.length, 2);
+  for (const name of names) assert.match(name, /^001800000000000-\d+-\d{4}\.json$/);
+  assert.equal(statSync(join(dir, "events", names[0])).mode & 0o777, 0o644);
+  const second = JSON.parse(readFileSync(join(dir, "events", names[1]), "utf8"));
+  assert.equal(second.v, 1);
+  assert.equal(second.wallet, OWNER);
+  assert.equal(second.id, names[1].replace(".json", ""));
+  assert.equal(second.at, "2027-01-15T08:00:00.000Z");
+  assert.deepEqual([second.asked.sell, second.reason], ["<redacted>", "said <redacted>"]);
+  // Full: counted, and the next one that fits says how many were lost.
+  for (let i = names.length; i < LINK.spoolMax; i += 1) writeFileSync(join(dir, "events", `${String(i).padStart(15, "0")}-1-0000.json`), "{}");
+  assert.equal(emitEvent(config, { type: "unlink" }, options), false);
+  assert.equal(emitEvent(config, { type: "unlink" }, options), false);
+  assert.equal(logs.at(-1)?.type, "agent_link_full");
+  rmSync(join(dir, "events", names[0]));
+  assert.equal(emitEvent(config, { type: "unlink" }, options), true);
+  const last = readdirSync(join(dir, "events")).filter((name) => name.startsWith("0018")).sort().at(-1) as string;
+  assert.equal(JSON.parse(readFileSync(join(dir, "events", last), "utf8")).dropped, 2);
+  // A directory other users can enter is not written to; no directory, no link: false, no throw.
+  chmodSync(join(dir, "events"), 0o775);
+  assert.equal(emitEvent(config, { type: "unlink" }, options), false);
+  assert.match(String(logs.at(-1)?.error), /open to other users/);
+  assert.equal(emitEvent(readConfig(env({ ERGODEX_AGENT_LINK: join(dir, "missing") })), { type: "unlink" }, options), false);
+  assert.equal(emitEvent(readConfig(env()), { type: "unlink" }, options), false);
+  assert.equal(readdirSync(join(dir, "events")).some((name) => name.startsWith(".")), false, "no half-written file is left");
+});
+
+test("watch: the agent says when it starts and whenever the stop goes on or off, whoever set it", () => {
+  const dir = linkDir();
+  const config = readConfig(env({ ERGODEX_AGENT_LINK: dir }));
+  const events: EventBody[] = [];
+  const watch = watchStop(config, (body) => void events.push(body), 3_600_000);
+  try {
+    assert.deepEqual(events, [{ type: "state", stopped: false, by: null, mode: "dry-run", start: true }]);
+    watch.check();
+    assert.equal(events.length, 1, "nothing new, nothing said");
+    writeFileSync(join(dir, "control", "STOP"), "x");
+    watch.check();
+    assert.deepEqual(events.at(-1), { type: "state", stopped: true, by: "telegram", mode: "dry-run", start: false });
+    assert.equal(existsSync(join(dir, "control", "STOP")), false);
+    rmSync(stopFile(config));
+    watch.check();
+    assert.deepEqual(events.at(-1), { type: "state", stopped: false, by: null, mode: "dry-run", start: false });
+    writeFileSync(stopFile(config), "now terminal");
+    watch.check();
+    const last = events.at(-1);
+    assert.equal(last?.type === "state" && last.by, "terminal");
+    assert.equal(events.length, 4);
+  } finally {
+    watch.end();
+  }
+});
+
+test("link code: ten unambiguous characters shown once; only its hash, bound to the wallet, leaves the process", () => {
+  const dir = linkDir();
+  const config = readConfig(env({ ERGODEX_AGENT_LINK: dir }));
+  const { code, offer } = createOffer(config, 1_800_000_000_000);
+  assert.match(code, new RegExp(`^[${CODE_ALPHABET}]{10}$`));
+  assert.doesNotMatch(CODE_ALPHABET, /[IO01]/);
+  const file = readFileSync(linkPaths(dir).offer, "utf8");
+  assert.equal(file.includes(code), false);
+  assert.deepEqual(JSON.parse(file), { v: 1, id: offer.id, wallet: OWNER, hash: codeHash(OWNER, code), expiresAt: 1_800_000_000_000 + LINK.offerMs, stopped: false, via: "terminal" });
+  writeFileSync(stopFile(config), "now");
+  assert.equal(createOffer(config).offer.stopped, true, "a chat linked to a stopped agent starts with the truth");
+  rmSync(stopFile(config));
+  assert.notEqual(codeHash(OWNER, code), codeHash(p2pk(`0008cd03${"5e".repeat(32)}`), code), "a code is for one wallet");
+  assert.notEqual(createOffer(config).code, code);
+  // The answer names the offer that was taken and the chat by four digits.
+  assert.equal(offerTaken(config, offer.id), null);
+  writeFileSync(linkPaths(dir).bound, JSON.stringify({ v: 1, offer: offer.id, chat: "4242", at: "2027-01-15T08:00:05.000Z" }));
+  assert.deepEqual(offerTaken(config, offer.id), { chat: "4242", at: "2027-01-15T08:00:05.000Z" });
+  assert.equal(offerTaken(config, "another"), null);
+  assert.throws(() => createOffer(readConfig(env())), /ERGODEX_AGENT_LINK/);
+});
+
+test("link_telegram: a one-tap link for the owner, the same one-time code as the terminal's, marked as the tool's; no limit used, nothing told, no password", async () => {
+  const dir = linkDir();
+  const f = fixture("ERG to SigUSD 1 ERG");
+  const { ctx, events, calls } = told({ ...LIVE_NODE, ERGODEX_AGENT_LINK: dir, ERGODEX_AGENT_MAX_TX_PER_DAY: "1" }, { build_swap: swapAnswer(f), submit_signed_tx: { txId: "d".repeat(64) } });
+  // In the tool list, plainly, and not as a tool that only reads.
+  const listed = ((await listTools(ctx)) as { name: string; description: string; inputSchema: { properties: object }; annotations: { readOnlyHint: boolean; destructiveHint: boolean } }[]).find((tool) => tool.name === "link_telegram")!;
+  assert.match(listed.description, /one-time link for the wallet's owner/);
+  assert.match(listed.description, /moves no funds, uses none of the limits/);
+  assert.deepEqual(listed.inputSchema.properties, {});
+  assert.deepEqual([listed.annotations.readOnlyHint, listed.annotations.destructiveHint], [false, false]);
+  const status = ((await listTools(ctx)) as { name: string; annotations: { readOnlyHint: boolean } }[]).find((tool) => tool.name === "agent_status")!;
+  assert.equal(status.annotations.readOnlyHint, true);
+
+  const answer = await run(ctx, "link_telegram", {});
+  assert.equal(answer.isError, false, answer.text);
+  const start = /^https:\/\/t\.me\/ergodex_app\?start=(agent-([A-HJ-NP-Z2-9]{10}))$/.exec(answer.json.link);
+  assert.ok(start, answer.json.link);
+  // Telegram's rule for a start parameter: [A-Za-z0-9_-], 64 characters at most.
+  assert.match(start[1], /^[A-Za-z0-9_-]{1,64}$/);
+  const code = start[2];
+  assert.equal(answer.json.code, `${code.slice(0, 5)}-${code.slice(5)}`);
+  assert.equal(answer.json.byHand, `/agent ${answer.json.code}`);
+  assert.deepEqual([answer.json.bot, answer.json.expiresInMinutes], ["@ergodex_app", 10]);
+  assert.match(answer.json.note, /works once/);
+  const offer = JSON.parse(readFileSync(linkPaths(dir).offer, "utf8"));
+  assert.equal(offer.hash, codeHash(OWNER, code));
+  assert.deepEqual([offer.v, offer.wallet, offer.via, offer.stopped], [1, OWNER, "mcp", false]);
+  assert.ok(offer.expiresAt > Date.now() + LINK.offerMs - 5_000 && offer.expiresAt <= Date.now() + LINK.offerMs);
+  assert.equal(readFileSync(linkPaths(dir).offer, "utf8").includes(code), false, "only the hash leaves the process");
+  // A second call is a new code; the first no longer has an offer.
+  const again = await run(ctx, "link_telegram", {});
+  assert.notEqual(again.json.link, answer.json.link);
+  assert.notEqual(JSON.parse(readFileSync(linkPaths(dir).offer, "utf8")).hash, offer.hash);
+  // Not an action: the owner's chat is told nothing, the day counts nothing, nothing was built or signed.
+  assert.deepEqual(events, []);
+  assert.deepEqual(ctx.ledger.spent(), { erg: 0n, count: 0 });
+  assert.equal(calls.remote.length + calls.signed.length, 0);
+  assert.equal((await run(ctx, "swap", SWAP_1)).json.status, "sent", "the one transaction of the day is still there");
+  // A stopped agent can still be linked (the owner wants its messages and its state), and the offer says it is stopped.
+  writeFileSync(stopFile(ctx.config), "now");
+  const stopped = await run(ctx, "link_telegram", {});
+  assert.equal(stopped.isError, false);
+  assert.equal(JSON.parse(readFileSync(linkPaths(dir).offer, "utf8")).stopped, true);
+  // The tool resumes nothing.
+  assert.equal(stopState(ctx.config).stopped, true);
+});
+
+test("link_telegram: off by default: not offered and refused in plain words without a link directory, or when it cannot be written; the Telegram name comes from the environment", async () => {
+  const none = context({}, {}).ctx;
+  // Off unless the owner set the link up: the tool is not in the list and the instructions do not name it.
+  assert.equal(((await listTools(none)) as { name: string }[]).some((tool) => tool.name === "link_telegram"), false);
+  const hello = (await handleMessage(none, { jsonrpc: "2.0", id: 1, method: "initialize", params: {} })) as { result: { instructions: string } };
+  assert.doesNotMatch(hello.result.instructions, /link_telegram/);
+  const refused = await run(none, "link_telegram", {});
+  assert.equal(refused.isError, true);
+  assert.match(refused.text, /Telegram is not set up for this agent wallet.*No link was made\./);
+  const dir = linkDir();
+  const { ctx } = context({ ERGODEX_AGENT_LINK: dir, ERGODEX_AGENT_TELEGRAM_BOT: "@my_test_bot" }, {});
+  assert.match((await run(ctx, "link_telegram", {})).json.link, /^https:\/\/t\.me\/my_test_bot\?start=agent-[A-Z2-9]{10}$/);
+  const linkedHello = (await handleMessage(ctx, { jsonrpc: "2.0", id: 1, method: "initialize", params: {} })) as { result: { instructions: string } };
+  assert.match(linkedHello.result.instructions, /link_telegram gives the owner a one-tap link/);
+  chmodSync(join(dir, "events"), 0o777);
+  const open = await run(ctx, "link_telegram", {});
+  assert.equal(open.isError, true);
+  assert.match(open.text, /cannot be written on the server right now\. No link was made/);
+  assert.doesNotMatch(open.text, new RegExp(dir), "the server's paths are not the model's business");
+  assert.equal(readConfig(env()).telegramBot, "ergodex_app");
+  assert.throws(() => readConfig(env({ ERGODEX_AGENT_TELEGRAM_BOT: "t.me/x?start=" })), /ERGODEX_AGENT_TELEGRAM_BOT/);
+});
