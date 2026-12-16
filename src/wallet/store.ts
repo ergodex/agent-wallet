@@ -14,7 +14,7 @@ import { createCipheriv, createDecipheriv, createHash, randomBytes, scryptSync }
 import { closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { addressTree } from "../shared/sign-check-model.ts";
-import { ACTIONS, ergToNano, type ActionKind } from "../config.ts";
+import { ACTIONS, endpointAllowed, ENDPOINT_RULE, ergToNano, type ActionKind } from "../config.ts";
 import { DEFAULT_ENDPOINT, DEFAULT_ERGOSCAN } from "../defaults.ts";
 import { generateEntropy, seedOf } from "./bip39.ts";
 import { deriveKey, EIP3_PATH } from "./key.ts";
@@ -55,6 +55,12 @@ export interface WalletPolicy {
   maxDcaCapBps: number;
   /** A swap leg on a venue whose price one pool box cannot confirm (V3 ranges, order venues and the like): refused or allowed. */
   uncheckedVenues: "refuse" | "allow";
+  /**
+   * Whether an action may hand back an ErgoPay link for a person to sign in their own wallet, outside
+   * these limits. Not written at creation: absent means off, and a policy without it is the policy it
+   * was before the field existed (the same fingerprint, the same seal).
+   */
+  ergopay?: boolean;
 }
 
 /** The limits proposed at creation: small enough that a mistake costs little. */
@@ -91,7 +97,7 @@ export function checkPolicy(policy: WalletPolicy): WalletPolicy {
   if (!P2PK_MAINNET(policy.address)) fail("address must be a mainnet wallet address (starts with 9)");
   if (policy.owner !== null && !P2PK_MAINNET(policy.owner)) fail("owner must be a mainnet wallet address (starts with 9) or null");
   if (policy.owner === policy.address) fail("owner must be another wallet than the agent's own");
-  if (typeof policy.endpoint !== "string" || !/^https?:\/\/[^\s]+$/.test(policy.endpoint)) fail("endpoint must be an http(s) URL");
+  if (!endpointAllowed(policy.endpoint)) fail(`endpoint must be ${ENDPOINT_RULE}`);
   if (typeof policy.ergoscan !== "string" || !/^https?:\/\/[^\s/]+(\/[^\s]*)?$/.test(policy.ergoscan)) fail("ergoscan must be an http(s) URL");
   if (!Array.isArray(policy.actions) || policy.actions.some((item) => !(ACTIONS as readonly string[]).includes(item))) fail(`actions must be some of ${ACTIONS.join(", ")}`);
   if (!policy.tokens || typeof policy.tokens.verified !== "boolean" || !Array.isArray(policy.tokens.extra)) fail("tokens must be { verified, extra }");
@@ -111,6 +117,7 @@ export function checkPolicy(policy: WalletPolicy): WalletPolicy {
   if (!whole(policy.maxPriceImpactBps, 0, 10_000)) fail("maxPriceImpactBps must be 0..10000");
   if (!whole(policy.maxDcaCapBps, 0, 5_000)) fail("maxDcaCapBps must be 0..5000");
   if (policy.uncheckedVenues !== "refuse" && policy.uncheckedVenues !== "allow") fail("uncheckedVenues must be refuse or allow");
+  if (policy.ergopay !== undefined && typeof policy.ergopay !== "boolean") fail("ergopay must be true or false");
   return policy;
 }
 
@@ -132,6 +139,8 @@ function canonical(policy: WalletPolicy): string {
     maxPriceImpactBps: policy.maxPriceImpactBps,
     maxDcaCapBps: policy.maxDcaCapBps,
     uncheckedVenues: policy.uncheckedVenues,
+    // Named only when on: every policy sealed before the field existed keeps its fingerprint.
+    ...(policy.ergopay === true ? { ergopay: true } : {}),
   });
 }
 
@@ -372,10 +381,6 @@ export function resealPolicy(dir: string, password: string, change: Partial<Wall
 }
 
 /**
- * The keystore password: a file the owner alone can read (ERGODEX_WALLET_PASSWORD_FILE, or the
- * systemd credential `wallet-password`), else ERGODEX_WALLET_PASSWORD. One trailing newline is dropped.
- */
-/**
  * The keystore password of the systemd credential `wallet-password` when the command runs with it
  * (`systemd-run -p LoadCredential=wallet-password:...`), else null. For the owner's own commands at a
  * terminal (policy-set, sweep): they still need the terminal and the typed confirmation; only the
@@ -387,11 +392,28 @@ export function credentialPassword(env: Record<string, string | undefined>): str
   return loadPassword({ CREDENTIALS_DIRECTORY: dir });
 }
 
-export function loadPassword(env: Record<string, string | undefined>): string {
+/** The password file of this environment: ERGODEX_WALLET_PASSWORD_FILE, else the systemd credential when it is there; "" for none. */
+function passwordFile(env: Record<string, string | undefined>): { file: string; explicit: boolean } {
   const explicit = (env.ERGODEX_WALLET_PASSWORD_FILE ?? "").trim();
-  const file = explicit || (env.CREDENTIALS_DIRECTORY ? join(env.CREDENTIALS_DIRECTORY, "wallet-password") : "");
-  if (file && (explicit || existsSync(file))) return readPrivateFile(file, "the password file", true, !explicit).replace(/\r?\n$/, "");
-  const value = env.ERGODEX_WALLET_PASSWORD ?? "";
-  if (!value) throw new WalletError("no keystore password: set ERGODEX_WALLET_PASSWORD_FILE (a 0600 file) or ERGODEX_WALLET_PASSWORD");
-  return value;
+  if (explicit) return { file: explicit, explicit: true };
+  const credential = env.CREDENTIALS_DIRECTORY ? join(env.CREDENTIALS_DIRECTORY, "wallet-password") : "";
+  return { file: credential && existsSync(credential) ? credential : "", explicit: false };
+}
+
+/** Whether this environment names a password file at all (the command asks at the terminal when it does not). */
+export function passwordConfigured(env: Record<string, string | undefined>): boolean {
+  return passwordFile(env).file !== "";
+}
+
+/**
+ * The keystore password: a file the owner alone can read (ERGODEX_WALLET_PASSWORD_FILE, or the systemd
+ * credential `wallet-password`). One trailing newline is dropped. Never an environment variable: a
+ * process's environment is open to its user's other processes, is copied into every child and ends up
+ * in configuration files; a variable that used to be read (ERGODEX_WALLET_PASSWORD) is refused by name.
+ */
+export function loadPassword(env: Record<string, string | undefined>): string {
+  const { file, explicit } = passwordFile(env);
+  if (file) return readPrivateFile(file, "the password file", true, !explicit).replace(/\r?\n$/, "");
+  if ((env.ERGODEX_WALLET_PASSWORD ?? "") !== "") throw new WalletError("ERGODEX_WALLET_PASSWORD is not read: the keystore password comes from a file only its owner can read (ERGODEX_WALLET_PASSWORD_FILE, mode 0600) or from the systemd credential wallet-password; take the variable out of the environment");
+  throw new WalletError("no keystore password: set ERGODEX_WALLET_PASSWORD_FILE (a 0600 file) or the systemd credential wallet-password");
 }

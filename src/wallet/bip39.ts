@@ -79,6 +79,8 @@ export function seedOf(entropy: Uint8Array, passphrase = ""): Buffer {
     at += part.length + 1;
   }
   indexes.fill(0);
+  // Each word's own bytes too: in order they are the phrase.
+  for (const part of parts) part.fill(0);
   try {
     return pbkdf2Sync(phrase, Buffer.from(`mnemonic${passphrase.normalize("NFKD")}`, "utf8"), 2048, 64, "sha512");
   } finally {

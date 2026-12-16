@@ -1,0 +1,28 @@
+{
+ "v": 1,
+ "address": "9eatpGQdYNjTi5ZZLK7Bo7C3ms6oECPnxbQTRn6sDcBNLMYSCa8",
+ "owner": "9eYMpbGgBf42bCcnB2nG3wQdqPzpCCw5eB1YaWUUen9uCaW3wwm",
+ "endpoint": "http://127.0.0.1:8080/v1/mcp",
+ "ergoscan": "https://api.ergoscan.me",
+ "actions": [
+  "swap",
+  "limit",
+  "cancel",
+  "dca",
+  "stop",
+  "smart",
+  "pool"
+ ],
+ "tokens": {
+  "verified": true,
+  "extra": []
+ },
+ "pools": [],
+ "maxErgPerTx": "1",
+ "maxErgPerDay": "5",
+ "maxTxPerDay": 20,
+ "maxSlippageBps": 100,
+ "maxPriceImpactBps": 300,
+ "maxDcaCapBps": 2500,
+ "uncheckedVenues": "refuse"
+}

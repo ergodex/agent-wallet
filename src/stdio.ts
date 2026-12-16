@@ -11,7 +11,7 @@
 import { createInterface } from "node:readline";
 import { createContext } from "./context.ts";
 import { watchStop } from "./link.ts";
-import { handleMessage } from "./server.ts";
+import { errorText, handleMessage } from "./server.ts";
 
 export function runStdio(): void {
   let ctx: ReturnType<typeof createContext>;
@@ -39,7 +39,7 @@ export function runStdio(): void {
         send({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "parse error" } });
         return;
       }
-      const answer = await handleMessage(ctx, message).catch((error: unknown) => ({ jsonrpc: "2.0", id: (message as { id?: unknown })?.id ?? null, error: { code: -32603, message: ctx.redact ? ctx.redact(error instanceof Error ? error.message.slice(0, 200) : "internal error") : "internal error" } }));
+      const answer = await handleMessage(ctx, message).catch((error: unknown) => ({ jsonrpc: "2.0", id: (message as { id?: unknown })?.id ?? null, error: { code: -32603, message: errorText(ctx, error, "internal error") } }));
       if (answer) send(answer);
     });
   }).on("close", () => void queue.then(() => process.exit(0)));

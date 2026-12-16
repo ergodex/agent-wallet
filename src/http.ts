@@ -15,7 +15,7 @@
 import { createHash, timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { ActionContext } from "./actions.ts";
-import { handleMessage } from "./server.ts";
+import { errorText, handleMessage } from "./server.ts";
 import { readPrivateFile, WalletError } from "./wallet/store.ts";
 
 export const HTTP_LIMITS = {
@@ -119,7 +119,7 @@ export function startHttp(ctx: ActionContext, options: HttpOptions): Promise<Ser
       if (Array.isArray(message)) return send(res, 400, { jsonrpc: "2.0", id: null, error: { code: -32600, message: "one JSON-RPC message per request" } });
       let answer: unknown = null;
       const work = queue.then(async () => {
-        answer = await handleMessage(ctx, message).catch((error: unknown) => ({ jsonrpc: "2.0", id: (message as { id?: unknown })?.id ?? null, error: { code: -32603, message: ctx.redact ? ctx.redact(error instanceof Error ? error.message.slice(0, 200) : "internal error") : "internal error" } }));
+        answer = await handleMessage(ctx, message).catch((error: unknown) => ({ jsonrpc: "2.0", id: (message as { id?: unknown })?.id ?? null, error: { code: -32603, message: ctx.redact ? errorText(ctx, error, "internal error") : "internal error" } }));
       });
       queue = work.catch(() => undefined);
       await work;

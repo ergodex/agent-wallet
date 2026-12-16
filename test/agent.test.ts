@@ -11,7 +11,7 @@ import { approvalFile, ergToNano, nanoText, policyApproved, policyHash, publicCo
 import { Ledger } from "../src/ledger.ts";
 import { codeHash, CODE_ALPHABET, createOffer, emitEvent, LINK, linkPaths, offerTaken, watchStop, type EventBody } from "../src/link.ts";
 import { RemoteRefusal, createRemote, type Remote } from "../src/remote.ts";
-import { callTool, handleMessage, listTools, passThrough } from "../src/server.ts";
+import { callTool, handleMessage, listTools, passThrough, withoutPaths } from "../src/server.ts";
 import { assertSameTx, nodeSign, signRequest } from "../src/signer.ts";
 import { base58Encode, blake2b } from "../src/shared/hash.ts";
 import { boxBytesOf, boxIdOf, ERG_ID, type TxBox } from "../src/shared/sign-check-model.ts";
@@ -65,7 +65,7 @@ function context(more: Record<string, string>, answers: Record<string, unknown |
   if (more.TEST_UNAPPROVED !== "1") writeFileSync(approvalFile(config), policyHash(config));
   const calls: Calls = { remote: [], signed: [] };
   const remote: Remote = {
-    tools: async () => [{ name: "get_quote" }, { name: "build_swap" }, { name: "submit_signed_tx" }, { name: "list_orders" }],
+    tools: async () => [{ name: "get_quote" }, { name: "build_swap" }, { name: "submit_signed_tx" }, { name: "list_orders" }, { name: "send_erg" }, { name: "relay_tx" }],
     call: async (name, args) => {
       calls.remote.push({ name, args });
       const answer = answers[name];
@@ -112,6 +112,9 @@ test("config: dry-run unless the owner says otherwise; the hosted endpoint by de
 
 test("config: refuses what it cannot read, and a node signer without the owner's node", () => {
   assert.throws(() => readConfig(env({ ERGODEX_MCP_URL: "ftp://endpoint.example" })), /ERGODEX_MCP_URL/);
+  // The endpoint is reached over TLS; plain http only on this machine (a server of one's own).
+  for (const url of ["http://endpoint.example/mcp", "http://127.0.0.1.evil.example/v1/mcp", "http://localhost.evil.example/mcp", "http://192.0.2.10:8080/mcp", "ftp://127.0.0.1/mcp", "https://"]) assert.throws(() => readConfig(env({ ERGODEX_MCP_URL: url })), /ERGODEX_MCP_URL must be an https URL/, url);
+  for (const url of ["https://endpoint.example/mcp", "http://127.0.0.1:8080/mcp", "http://localhost:8080/mcp", "http://[::1]:8080/mcp"]) assert.equal(readConfig(env({ ERGODEX_MCP_URL: url })).mcpUrl, url);
   assert.throws(() => readConfig(env({ ERGODEX_AGENT_SIGNER: "ledger" })), /key, node or none/);
   assert.throws(() => readConfig(env({ ERGODEX_AGENT_ADDRESS: "9abc" })), /ERGODEX_AGENT_ADDRESS/);
   assert.throws(() => readConfig(env({ ERGODEX_AGENT_MODE: "yolo" })), /dry-run or live/);
@@ -253,7 +256,10 @@ test("swap, live without a signer: the checked unsigned transaction is left in a
   const { ctx, calls } = context({ ERGODEX_AGENT_MODE: "live" }, { build_swap: swapAnswer(f) });
   const answer = await run(ctx, "swap", { sell: "ERG", buy: SIGUSD, amount: "1000000000" });
   assert.equal(answer.json.status, "unsigned");
-  assert.deepEqual(JSON.parse(readFileSync(answer.json.file, "utf8")), f.unsigned);
+  // The answer names the file, not where the state directory is: no local path goes to the model.
+  assert.match(answer.json.file, /^\d+-swap\.json$/);
+  assert.equal(JSON.stringify(answer.json).includes(ctx.config.stateDir), false);
+  assert.deepEqual(JSON.parse(readFileSync(join(ctx.config.stateDir, "unsigned", answer.json.file), "utf8")), f.unsigned);
   assert.equal(readdirSync(join(ctx.config.stateDir, "unsigned")).length, 1);
   assert.equal(calls.signed.length, 0);
 });
@@ -371,12 +377,31 @@ test("limit_order: the price is read with the allowlist's own decimals and must 
   assert.match(wrong.text, /does not match the order \(another price\)/);
 });
 
-test("ergopay: true hands back a link for a person; no address leaves and nothing is signed here", async () => {
-  const { ctx, calls } = context({}, { build_swap: { kind: "swap", ergopay: { url: "ergopay://host/x", sessionId: "f".repeat(32) } } });
+test("ergopay: off unless the owner allowed it; allowed, it hands back a link for a person, no address leaves and nothing is signed here", async () => {
+  const built = { build_swap: { kind: "swap", ergopay: { url: "ergopay://host/x", sessionId: "f".repeat(32) } }, build_limit_order: { ergopay: { url: "ergopay://host/y" } } };
+  // Off by default: a link is signed by a person in their own wallet, outside these limits.
+  const off = context({}, built);
+  assert.equal(off.ctx.config.ergopay, false);
+  assert.equal(publicConfig(off.ctx.config).ergopayLinks, false);
+  for (const [tool, args] of [["swap", { sell: "ERG", buy: SIGUSD, amount: "1000000000" }], ["limit_order", { sell: "ERG", buy: SIGUSD, amount: "1000000000", price: "0.5" }], ["cancel_order", { boxId: "a".repeat(64) }]] as const) {
+    const refused = await run(off.ctx, tool, { ...args, ergopay: true });
+    assert.equal(refused.isError, true, tool);
+    assert.match(refused.text, /ErgoPay links are off for this wallet.*the owner turns them on.*Nothing was built/, tool);
+  }
+  assert.equal(off.calls.remote.length, 0, "nothing is asked of the endpoint");
+  // The same call without the flag is an ordinary action.
+  assert.equal((await run(context({}, { build_swap: swapAnswer(fixture("ERG to SigUSD 1 ERG")) }).ctx, "swap", { sell: "ERG", buy: SIGUSD, amount: "1000000000" })).json.status, "dry-run");
+
+  const { ctx, calls } = context({ ERGODEX_AGENT_ERGOPAY: "yes" }, built);
+  assert.equal(publicConfig(ctx.config).ergopayLinks, true);
   const answer = await run(ctx, "swap", { sell: "ERG", buy: SIGUSD, amount: "1000000000", ergopay: true });
   assert.equal(answer.json.status, "ergopay");
   assert.deepEqual(calls.remote[0].args, { sell: ERG_ID, buy: SIGUSD, amount: "1000000000", slippageBps: 50, via: "ergopay" });
   assert.equal(calls.signed.length, 0);
+  // Turning it on is a change of the policy the owner approved; off (the default, or said so) is the policy as it was.
+  assert.notEqual(policyHash(readConfig(env({ ERGODEX_AGENT_STATE: ctx.config.stateDir, ERGODEX_AGENT_ERGOPAY: "yes" }))), policyHash(readConfig(env({ ERGODEX_AGENT_STATE: ctx.config.stateDir }))));
+  assert.equal(policyHash(readConfig(env({ ERGODEX_AGENT_STATE: ctx.config.stateDir, ERGODEX_AGENT_ERGOPAY: "no" }))), policyHash(readConfig(env({ ERGODEX_AGENT_STATE: ctx.config.stateDir }))));
+  assert.throws(() => readConfig(env({ ERGODEX_AGENT_ERGOPAY: "true" })), /ERGODEX_AGENT_ERGOPAY must be yes or no/);
 });
 
 /* ---------------- the local server ---------------- */
@@ -389,6 +414,13 @@ test("the local server offers its own actions and the remote's read tools, never
   assert.ok(names.includes("get_quote") && names.includes("list_orders"));
   assert.ok(!names.includes("build_swap") && !names.includes("submit_signed_tx"));
   assert.equal(passThrough({ name: "build_pool_create" }), false);
+  // An allowlist of read prefixes, not a list of what to hide: a tool the endpoint adds under another name is not offered.
+  for (const name of ["get_quote", "find_tokens", "list_pools"]) assert.equal(passThrough({ name }), true, name);
+  for (const name of ["submit_signed_tx", "send_erg", "relay_tx", "sign", "ergodex", "getquote", "xget_quote", "GET_quote"]) assert.equal(passThrough({ name }), false, name);
+  assert.ok(!names.includes("send_erg") && !names.includes("relay_tx"));
+  const sent = await callTool(ctx, "send_erg", { to: OWNER });
+  assert.equal(sent.isError, true);
+  assert.match(sent.content[0].text, /unknown tool/);
   assert.equal((await callTool(ctx, "submit_signed_tx", { tx: "{}" })).isError, true);
   assert.equal((await callTool(ctx, "build_swap", {})).isError, true);
   assert.equal(calls.remote.length, 0);
@@ -762,7 +794,7 @@ test("told: signed but not relayed, a remote that cannot build, an ErgoPay link;
   await run(none.ctx, "swap", SWAP_1);
   assert.ok(none.events[0].type === "action" && none.events[0].outcome === "rejected" && /no route/.test(none.events[0].reason ?? ""));
 
-  const pay = told({}, { build_swap: { ergopay: { url: "ergopay://x" } } });
+  const pay = told({ ERGODEX_AGENT_ERGOPAY: "yes" }, { build_swap: { ergopay: { url: "ergopay://x" } } });
   await run(pay.ctx, "swap", { ...SWAP_1, ergopay: true });
   assert.ok(pay.events[0].type === "action" && pay.events[0].outcome === "ergopay" && pay.events[0].asked.ergopay === true);
 
@@ -928,4 +960,119 @@ test("link_telegram: off by default: not offered and refused in plain words with
   assert.doesNotMatch(open.text, new RegExp(dir), "the server's paths are not the model's business");
   assert.equal(readConfig(env()).telegramBot, "ergodex_app");
   assert.throws(() => readConfig(env({ ERGODEX_AGENT_TELEGRAM_BOT: "t.me/x?start=" })), /ERGODEX_AGENT_TELEGRAM_BOT/);
+});
+
+/* ---------------- stop_order: the owner's slippage cap, and the stop read on its own quote ---------------- */
+
+const STOP_CRUX = "00b42b41cb438c41d0139aa8432eb5eeb70d5a02d3df891f880d5fe08670c365";
+const STOP_RSN = "8b08cdd5449a9592a9e79711d7d79249d7a03c535d17efaee83e216e80a44c4b";
+type RatioText = { num: string; den: string };
+
+/**
+ * What the remote build_stop_order answers for a stop fixture: the quote in raw taken per given, as the
+ * order holds it (floor < stop < market < take profit both ways). Both fixtures were built with 500 bps.
+ */
+function stopAnswer(f: Fixture, terms: { stop: RatioText; floor: RatioText; market: RatioText | null; tp?: RatioText | null; slippageBps?: number }) {
+  return {
+    kind: "stop",
+    orderId: f.unsigned.inputs[0].boxId,
+    quote: { assetIn: f.shown.assetIn, assetOut: f.shown.assetIn === ERG_ID ? STOP_RSN : ERG_ID, amountInRaw: f.shown.amountIn, confirmBlocks: 3, slippageBps: terms.slippageBps ?? 500, market: terms.market, stop: terms.stop, floor: terms.floor, tp: terms.tp ?? null, stopPrice: "shown", floorPrice: "shown", tpPrice: null },
+    unsigned: f.unsigned,
+  };
+}
+/** Stop: sell 400 CRUX, stop 1164.41 CRUX per ERG (10000000 / 116441 nanoERG per raw CRUX), floor 5 % under it. */
+const CRUX_STOP = { stop: { num: "10000000", den: "116441" }, floor: { num: "9500000", den: "116441" }, market: { num: "11000000", den: "116441" } };
+const CRUX_ARGS = { sell: STOP_CRUX, buy: "ERG", amount: "4000000", stop: "1164.41", expiryBlocks: 5040 };
+/** OCO: buy RSN with 4 ERG, stop 24.4164 and take profit 32.2296 RSN per ERG. */
+const RSN_OCO = { stop: { num: "61041", den: "2500000000" }, floor: { num: "1159779", den: "50000000000" }, market: { num: "70000", den: "2500000000" }, tp: { num: "40287", den: "1250000000" } };
+const RSN_ARGS = { sell: "ERG", buy: STOP_RSN, amount: "4000000000", stop: "24.4164", takeProfit: "32.2296", expiryBlocks: 5040 };
+/** 400 CRUX are worth 3 ERG here: inside the tests' 5 ERG a transaction. */
+const CRUX_WORTH = { get_quote: { amountOutRaw: "3000000000" } };
+
+test("stop_order: the room under the stop is the owner's slippage cap, never more; with the default cap of 100 bps no stop is placed", async () => {
+  const f = fixture("Stop: sell 400 CRUX");
+  // The owner allows 500 bps: the stop's default room is asked for by number, never left to the endpoint.
+  const open = context({ ERGODEX_AGENT_MAX_SLIPPAGE_BPS: "500" }, { ...CRUX_WORTH, build_stop_order: stopAnswer(f, CRUX_STOP) });
+  const placed = await run(open.ctx, "stop_order", CRUX_ARGS);
+  assert.equal(placed.isError, false, placed.text);
+  assert.equal(placed.json.status, "dry-run");
+  assert.equal(placed.json.slippageBps, 500);
+  assert.equal(open.calls.remote.find((call) => call.name === "build_stop_order")?.args.slippageBps, 500);
+  // More room than the owner allows is refused before anything is built.
+  for (const slippageBps of [1000, 2000, 5000]) {
+    const over = context({ ERGODEX_AGENT_MAX_SLIPPAGE_BPS: "500" }, { ...CRUX_WORTH, build_stop_order: stopAnswer(f, CRUX_STOP) });
+    const refused = await run(over.ctx, "stop_order", { ...CRUX_ARGS, slippageBps });
+    assert.equal(refused.isError, true);
+    assert.match(refused.text, new RegExp(`slippage ${slippageBps} bps is over the owner's cap of 500 bps`));
+    assert.equal(over.calls.remote.length, 0);
+  }
+  // The default cap (100 bps) is under the endpoint's smallest step: a stop needs the owner's word.
+  const tight = context({}, { ...CRUX_WORTH, build_stop_order: stopAnswer(f, CRUX_STOP) });
+  const none = await run(tight.ctx, "stop_order", CRUX_ARGS);
+  assert.equal(none.isError, true);
+  assert.match(none.text, /a stop needs room of at least 200 bps under its stop price; the owner's slippage cap is 100 bps/);
+  assert.equal(tight.calls.remote.length, 0);
+  // Between two steps the largest one under the cap is asked for: 200 with a cap of 300.
+  const low = context({ ERGODEX_AGENT_MAX_SLIPPAGE_BPS: "300" }, { ...CRUX_WORTH, build_stop_order: stopAnswer(f, CRUX_STOP) });
+  const mismatch = await run(low.ctx, "stop_order", CRUX_ARGS);
+  assert.equal(low.calls.remote.find((call) => call.name === "build_stop_order")?.args.slippageBps, 200);
+  // ...and a quote made with another room than the one asked for (this build's 500) is not signed.
+  assert.equal(mismatch.isError, true);
+  assert.match(mismatch.text, /nothing was signed: the stop's quote is not for this request/);
+});
+
+test("stop_order: the stop is the price asked, the floor is the stop less the slippage, and both are on the right side of the quote's market", async () => {
+  const f = fixture("Stop: sell 400 CRUX");
+  const open = { ERGODEX_AGENT_MAX_SLIPPAGE_BPS: "500" };
+  const refusal = async (terms: Parameters<typeof stopAnswer>[1], args: Record<string, unknown> = CRUX_ARGS) => {
+    const answer = await run(context(open, { ...CRUX_WORTH, build_stop_order: stopAnswer(f, terms) }).ctx, "stop_order", args);
+    assert.equal(answer.isError, true, "it was not refused");
+    return answer.text;
+  };
+  // A floor further under the stop than the room asked for: the order would sell for less than the owner allowed.
+  assert.match(await refusal({ ...CRUX_STOP, floor: { num: "9000000", den: "116441" } }), /nothing was signed: the floor is not the stop less 500 bps/);
+  assert.match(await refusal({ ...CRUX_STOP, floor: { num: "1", den: "116441" } }), /the floor is not the stop less 500 bps/);
+  // The stop of the quote is not the one the agent asked for.
+  assert.match(await refusal(CRUX_STOP, { ...CRUX_ARGS, stop: "1200" }), /nothing was signed: the stop of the quote is not the price asked/);
+  // A stop the market has already crossed would trigger at once: floor < stop < market, raw taken per given.
+  assert.match(await refusal({ ...CRUX_STOP, market: { num: "9900000", den: "116441" } }), /nothing was signed: the stop is not below the market/);
+  assert.match(await refusal({ ...CRUX_STOP, market: CRUX_STOP.stop }), /the stop is not below the market/);
+  assert.match(await refusal({ ...CRUX_STOP, market: null }), /nothing was signed: the quote names no market price to compare the stop with/);
+  assert.match(await refusal({ ...CRUX_STOP, market: { num: "0", den: "1" } }), /names no market price/);
+  // The same quote, unchanged, passes; an equal ratio written another way is the same price.
+  const same = await run(context(open, { ...CRUX_WORTH, build_stop_order: stopAnswer(f, { ...CRUX_STOP, market: { num: "22000000", den: "232882" } }) }).ctx, "stop_order", { ...CRUX_ARGS, slippageBps: 500 });
+  assert.equal(same.isError, false, same.text);
+
+  // An OCO selling ERG: the take profit is the price asked and stands above the market.
+  const oco = fixture("OCO: buy RSN with 4 ERG");
+  const ok = await run(context(open, { build_stop_order: stopAnswer(oco, RSN_OCO) }).ctx, "stop_order", RSN_ARGS);
+  assert.equal(ok.isError, false, ok.text);
+  const ocoRefusal = async (terms: Parameters<typeof stopAnswer>[1], args: Record<string, unknown> = RSN_ARGS) => (await run(context(open, { build_stop_order: stopAnswer(oco, terms) }).ctx, "stop_order", args)).text;
+  assert.match(await ocoRefusal({ ...RSN_OCO, market: { num: "81000", den: "2500000000" } }), /nothing was signed: the take profit is not above the market/);
+  assert.match(await ocoRefusal(RSN_OCO, { ...RSN_ARGS, takeProfit: "40" }), /nothing was signed: the take profit of the quote is not the price asked/);
+  assert.match(await ocoRefusal({ ...RSN_OCO, market: { num: "61000", den: "2500000000" } }), /the stop is not below the market/);
+});
+
+/* ---------------- No local path goes back to the model ---------------- */
+
+test("paths: an error that names a file of this machine reaches the model without the path", async () => {
+  assert.equal(withoutPaths("the password file is readable by others (mode 644); run chmod 600 /etc/agent/wallet-password"), "the password file is readable by others (mode 644); run chmod 600 <path>");
+  assert.equal(withoutPaths("EEXIST: file already exists, mkdir '/var/lib/agent/state/unsigned'"), "EEXIST: file already exists, mkdir '<path>'");
+  assert.equal(withoutPaths("the keystore not found: ~/.agent/wallet/keystore.json"), "the keystore not found: <path>");
+  assert.equal(withoutPaths("open ./relative/dir/file.json and ../up/one/file"), "open <path> and <path>");
+  // What is not a local path stays: addresses of the network, pairs, fractions, a tool's own words.
+  for (const text of ["the endpoint https://mcp.example.org/v1/mcp did not answer JSON (HTTP 502)", "quote: no route for ERG/SigUSD", "price 1/2 of 3/4", "ergopay://host/x/y", "stop / OCO", "retry after 60 s", "http://127.0.0.1:8080/mcp"]) assert.equal(withoutPaths(text), text);
+
+  // Live without a signer, and the place for the unsigned file is taken: the fs error names its path.
+  const f = fixture("ERG to SigUSD 1 ERG");
+  const { ctx } = context({ ERGODEX_AGENT_MODE: "live" }, { build_swap: swapAnswer(f) });
+  writeFileSync(join(ctx.config.stateDir, "unsigned"), "in the way");
+  const failed = await run(ctx, "swap", SWAP_1);
+  assert.equal(failed.isError, true);
+  assert.match(failed.text, /^failed: /);
+  assert.equal(failed.text.includes(ctx.config.stateDir), false, failed.text);
+  assert.doesNotMatch(failed.text, /\/tmp\/|agent-test-/);
+  // The same through JSON-RPC, where an error outside a tool call is answered.
+  const rpc = (await handleMessage({ ...ctx, remote: { tools: async () => { throw new Error(`ENOENT: no such file or directory, open '${ctx.config.stateDir}/x.json'`); }, call: ctx.remote.call } }, { jsonrpc: "2.0", id: 7, method: "tools/list" })) as { error: { message: string } };
+  assert.equal(rpc.error.message.includes(ctx.config.stateDir), false, rpc.error.message);
 });

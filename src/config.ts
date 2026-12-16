@@ -60,7 +60,36 @@ export interface AgentConfig {
   linkDir?: string;
   /** The Telegram bot the owner's link opens (link_telegram, actions.ts): ERGODEX_AGENT_TELEGRAM_BOT, by default ergodex_app. */
   telegramBot: string;
+  /**
+   * Whether an action may hand back an ErgoPay link (`ergopay: true`) instead of going through the
+   * checks and limits here. A link is signed by a person in their own wallet, so the limits do not
+   * bound it: off unless the owner said so (the sealed policy's `ergopay`, or ERGODEX_AGENT_ERGOPAY=yes
+   * for the other signers).
+   */
+  ergopay: boolean;
 }
+
+const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "[::1]"]);
+
+/**
+ * Whether `url` may be the endpoint that builds the transactions: https, or plain http on this very
+ * machine (a server of one's own next to the wallet). Over plain http to anywhere else, whoever sits on
+ * the way answers in the endpoint's place.
+ */
+export function endpointAllowed(url: unknown): boolean {
+  if (typeof url !== "string" || /\s/.test(url)) return false;
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return false;
+  }
+  if (!parsed.hostname) return false;
+  if (parsed.protocol === "https:") return true;
+  return parsed.protocol === "http:" && LOOPBACK_HOSTS.has(parsed.hostname);
+}
+
+export const ENDPOINT_RULE = "an https URL (plain http only on this machine: 127.0.0.1, ::1 or localhost)";
 
 const NANO = 1_000_000_000n;
 
@@ -96,7 +125,7 @@ function telegramBotOf(env: Record<string, string | undefined>): string {
 }
 
 /** Settings of the environment that a key wallet takes from its sealed policy instead. */
-const POLICY_ENV = ["ERGODEX_AGENT_ADDRESS", "ERGODEX_AGENT_ADDRESSES", "ERGODEX_AGENT_TOKENS", "ERGODEX_AGENT_ACTIONS", "ERGODEX_AGENT_POOLS", "ERGODEX_AGENT_MAX_ERG_PER_TX", "ERGODEX_AGENT_MAX_ERG_PER_DAY", "ERGODEX_AGENT_MAX_TX_PER_DAY", "ERGODEX_AGENT_MAX_SLIPPAGE_BPS", "ERGODEX_AGENT_MAX_PRICE_IMPACT_BPS", "ERGODEX_AGENT_MAX_DCA_CAP_BPS", "ERGODEX_AGENT_STATE"];
+const POLICY_ENV = ["ERGODEX_AGENT_ADDRESS", "ERGODEX_AGENT_ADDRESSES", "ERGODEX_AGENT_TOKENS", "ERGODEX_AGENT_ACTIONS", "ERGODEX_AGENT_POOLS", "ERGODEX_AGENT_MAX_ERG_PER_TX", "ERGODEX_AGENT_MAX_ERG_PER_DAY", "ERGODEX_AGENT_MAX_TX_PER_DAY", "ERGODEX_AGENT_MAX_SLIPPAGE_BPS", "ERGODEX_AGENT_MAX_PRICE_IMPACT_BPS", "ERGODEX_AGENT_MAX_DCA_CAP_BPS", "ERGODEX_AGENT_ERGOPAY", "ERGODEX_AGENT_STATE"];
 
 /**
  * The agent's own key: everything that decides what may be signed comes from the wallet's policy file
@@ -140,6 +169,8 @@ export function fromPolicy(policy: WalletPolicy, walletDir: string, mode: "dry-r
     maxDcaCapBps: policy.maxDcaCapBps,
     stateDir: walletDir,
     telegramBot: "ergodex_app",
+    // Absent in a policy sealed before the field existed: off.
+    ergopay: policy.ergopay === true,
   };
 }
 
@@ -149,7 +180,7 @@ export function readConfig(env: Record<string, string | undefined> = process.env
   if (signer === "key") return keyWalletConfig(env);
   if (signer !== "none" && signer !== "node") throw new Error("ERGODEX_AGENT_SIGNER must be key, node or none");
   const mcpUrl = (env.ERGODEX_MCP_URL ?? "").trim() || DEFAULT_ENDPOINT;
-  if (!/^https?:\/\/[^\s]+$/.test(mcpUrl)) throw new Error(`ERGODEX_MCP_URL must be the MCP endpoint, e.g. ${DEFAULT_ENDPOINT}`);
+  if (!endpointAllowed(mcpUrl)) throw new Error(`ERGODEX_MCP_URL must be ${ENDPOINT_RULE}, e.g. ${DEFAULT_ENDPOINT}`);
   const address = (env.ERGODEX_AGENT_ADDRESS ?? "").trim();
   if (!/^0008cd/.test(addressTree(address) ?? "")) throw new Error("ERGODEX_AGENT_ADDRESS must be the wallet's own address (P2PK, starts with 9)");
   const addresses = (env.ERGODEX_AGENT_ADDRESSES ?? "").split(",").map((item) => item.trim()).filter(Boolean);
@@ -186,6 +217,8 @@ export function readConfig(env: Record<string, string | undefined> = process.env
   const maxErgPerTx = ergToNano(env.ERGODEX_AGENT_MAX_ERG_PER_TX ?? "0", "ERGODEX_AGENT_MAX_ERG_PER_TX");
   const maxErgPerDay = ergToNano(env.ERGODEX_AGENT_MAX_ERG_PER_DAY ?? "0", "ERGODEX_AGENT_MAX_ERG_PER_DAY");
   if (maxErgPerDay < maxErgPerTx) throw new Error("ERGODEX_AGENT_MAX_ERG_PER_DAY is under ERGODEX_AGENT_MAX_ERG_PER_TX");
+  const ergopay = (env.ERGODEX_AGENT_ERGOPAY ?? "").trim() || "no";
+  if (ergopay !== "yes" && ergopay !== "no") throw new Error("ERGODEX_AGENT_ERGOPAY must be yes or no");
 
   return {
     mcpUrl,
@@ -211,6 +244,7 @@ export function readConfig(env: Record<string, string | undefined> = process.env
     stateDir: (env.ERGODEX_AGENT_STATE ?? "").trim() || join(homedir(), ".ergodex-agent"),
     linkDir: linkDirOf(env),
     telegramBot: telegramBotOf(env),
+    ergopay: ergopay === "yes",
   };
 }
 
@@ -237,6 +271,8 @@ export function policyHash(config: AgentConfig): string {
     maxSlippageBps: config.maxSlippageBps,
     maxPriceImpactBps: config.maxPriceImpactBps,
     maxDcaCapBps: config.maxDcaCapBps,
+    // Named only when on: a policy approved before the switch existed keeps its fingerprint.
+    ...(config.ergopay ? { ergopay: true } : {}),
   };
   return createHash("sha256").update(JSON.stringify(policy)).digest("hex").slice(0, 16);
 }
@@ -356,6 +392,7 @@ export function publicConfig(config: AgentConfig): Record<string, unknown> {
     policyApprovedByOwner: policyApproved(config),
     ...(config.signer === "key" ? { independentChecks: config.ergoscanUrl ?? null, uncheckedVenues: config.uncheckedVenues, sweepAddressSet: config.ownerAddress != null } : {}),
     stopped: stopped(config),
+    ergopayLinks: config.ergopay,
     maxErgPerTx: nanoText(config.maxErgPerTx),
     maxErgPerDay: nanoText(config.maxErgPerDay),
     maxTxPerDay: config.maxTxPerDay,

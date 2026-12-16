@@ -22,7 +22,7 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { addressTree, checkSignature, ERG_ID, orderSignErg, swapErgExtra } from "./shared/sign-check-model.ts";
 import { cancelRule, checkFlows, clCreateRule, cpCreateRule, cpDepositRule, cpMintRule, cpRedeemRule, MINER_FEE_TREE, type RuleOf } from "./shared/sign-check-ops.ts";
-import { LIMIT_EXECUTORS, limitExpiryBlocks, OUR_EXECUTORS, priceRatio, v3OrderRule } from "./shared/sign-check-orders.ts";
+import { LIMIT_EXECUTORS, limitExpiryBlocks, OUR_EXECUTORS, priceRatio, v3OrderRule, type Ratio } from "./shared/sign-check-orders.ts";
 import { DCA3_FLOOR_INTERVAL_BLOCKS, graceBlocks } from "./shared/dca.ts";
 import { CP_RENT_FLOOR_NANO } from "./shared/pool-floor.ts";
 import { nanoText, policyApproved, policyHash, publicConfig, stopRefusal, type ActionKind, type AgentConfig } from "./config.ts";
@@ -265,9 +265,10 @@ async function finish(ctx: ActionContext, checked: Checked): Promise<Record<stri
   if (config.signer === "none") {
     // No signer here: the owner signs the checked transaction themselves.
     mkdirSync(join(config.stateDir, "unsigned"), { recursive: true, mode: 0o700 });
-    const file = join(config.stateDir, "unsigned", `${Date.now()}-${checked.kind}.json`);
-    writeFileSync(file, JSON.stringify(checked.unsigned), { mode: 0o600 });
-    return { ...base, status: "unsigned", signed: false, file, note: "No signer is configured: the checked unsigned transaction is in `file` for the owner to sign. Or call the action with ergopay: true for a link to approve in a mobile wallet." };
+    // The model is told the file's name, not where the state directory is: the owner knows the place.
+    const file = `${Date.now()}-${checked.kind}.json`;
+    writeFileSync(join(config.stateDir, "unsigned", file), JSON.stringify(checked.unsigned), { mode: 0o600 });
+    return { ...base, status: "unsigned", signed: false, file, note: "No signer is configured: the checked unsigned transaction is the file `file` in the `unsigned` folder of the agent's state directory, for the owner to sign." + (config.ergopay ? " Or call the action with ergopay: true for a link to approve in a mobile wallet." : "") };
   }
   let prepared: unknown;
   if (ctx.prepare) {
@@ -399,13 +400,28 @@ function flows(ctx: ActionContext, unsigned: unknown, rule: RuleOf, what: string
   return result.net;
 }
 
-/** An ErgoPay link instead of a signature here: a person reads and approves it in a mobile wallet. */
+/**
+ * An ErgoPay link instead of a signature here: a person reads and approves it in a mobile wallet. That
+ * signature is the person's, in a wallet of their own, and none of the limits here bound it: a model
+ * could hand its owner a transaction this wallet would have refused. So it is off unless the owner
+ * allowed it (the sealed policy's `ergopay`; ERGODEX_AGENT_ERGOPAY=yes for the other signers).
+ */
 async function viaErgoPay(ctx: ActionContext, tool: string, args: Args): Promise<Record<string, unknown>> {
+  if (!ctx.config.ergopay) {
+    const how = ctx.config.signer === "key" ? "the owner turns them on at the terminal (`ergodex-agent-wallet wallet policy-set --ergopay yes`)" : "the owner turns them on with ERGODEX_AGENT_ERGOPAY=yes and approves the limits again";
+    throw new PolicyRefusal(`ErgoPay links are off for this wallet: a link is approved by a person in a wallet of their own, outside the owner's limits here, so ${how}. Nothing was built. Call the action without ergopay to go through the checks and limits.`);
+  }
   const built = await ctx.remote.call(tool, { ...args, via: "ergopay" });
   return { status: "ergopay", signed: false, ergopay: built.ergopay, note: "A person opens the link in a mobile Ergo wallet, reads the transaction and approves it there. Follow it with get_ergopay_status." };
 }
 
 const same = (a: unknown, b: unknown) => String(a) === String(b);
+/** Two prices as fractions: the same one, whatever way each is written; and a < b. */
+const sameRatio = (a: Ratio, b: Ratio) => a.num * b.den === b.num * a.den;
+const belowRatio = (a: Ratio, b: Ratio) => a.num * b.den < b.num * a.den;
+/** The rooms under a stop the endpoint offers, and the one it takes when none is asked. */
+const STOP_SLIPPAGE_STEPS = [200, 500, 1_000, 2_000] as const;
+const STOP_SLIPPAGE_DEFAULT = 500;
 
 /**
  * The agent's own key places no limit order under the market: an order that sells for less than
@@ -432,7 +448,7 @@ async function limitAgainstMarket(ctx: ActionContext, sell: string, buy: string,
 const P = {
   asset: (what: string) => ({ type: "string", description: `${what}: a token id (64 hex) or "ERG". Must be on the owner's allowlist.` }),
   raw: (what: string) => ({ type: "string", description: `${what}, raw units as a string of digits (human amount x 10^decimals).` }),
-  ergopay: { type: "boolean", description: "true: return an ErgoPay link for a person to approve in a mobile wallet instead of signing here. The link is built when the wallet opens it, with the same checks: never a way round a refusal." },
+  ergopay: { type: "boolean", description: "true: return an ErgoPay link for a person to approve in a mobile wallet instead of signing here. Off unless the owner allowed it (agent_status: ergopayLinks); refused otherwise. The link is built when the wallet opens it, with the same checks: never a way round a refusal." },
 };
 const object = (properties: Record<string, unknown>, required: string[] = []) => ({ type: "object", properties, required, additionalProperties: false });
 
@@ -677,17 +693,34 @@ export const ACTION_TOOLS: readonly ActionTool[] = [
     name: "stop_order",
     title: "Stop or OCO order",
     kind: "stop",
-    description: "Places a stop (with `takeProfit`, an OCO) between ERG and a token: ErgoDEX's executor sells when the market crosses the stop, never under the floor. Prices are TOKEN per ERG as text. Checked here: the order box is the pinned order contract of this wallet with the quoted floor, stop and take profit, and the ErgoDEX executor alone.",
-    inputSchema: object({ sell: P.asset("The asset to sell when the stop triggers"), buy: P.asset("The asset to receive (one side is ERG)"), amount: P.raw("Amount to sell"), stop: { type: "string", description: "Stop price as text, TOKEN per ERG (how many tokens 1 ERG buys), also when the token is priced in ERG: a stop at 0.03 ERG per RSN is \"33.333333\". Selling a token it is above the market number; selling ERG, below." }, takeProfit: { type: "string", description: "Optional take profit, TOKEN per ERG: makes it an OCO." }, slippageBps: { type: "integer", description: "How far under the stop the sale may go; default 500." }, expiryBlocks: { type: "integer", description: "Blocks until it expires (720 a day); 0 or omitted: the longest." }, ergopay: P.ergopay }, ["sell", "buy", "amount", "stop"]),
+    description: "Places a stop (with `takeProfit`, an OCO) between ERG and a token: ErgoDEX's executor sells when the market crosses the stop, never under the floor. Prices are TOKEN per ERG as text. Checked here: the stop and the take profit are the prices asked, the floor is the stop less the slippage, the stop is still below the market (it does not trigger at once), and the order box is the pinned order contract of this wallet with exactly these terms and the ErgoDEX executor alone.",
+    inputSchema: object({ sell: P.asset("The asset to sell when the stop triggers"), buy: P.asset("The asset to receive (one side is ERG)"), amount: P.raw("Amount to sell"), stop: { type: "string", description: "Stop price as text, TOKEN per ERG (how many tokens 1 ERG buys), also when the token is priced in ERG: a stop at 0.03 ERG per RSN is \"33.333333\". Selling a token it is above the market number; selling ERG, below." }, takeProfit: { type: "string", description: "Optional take profit, TOKEN per ERG: makes it an OCO." }, slippageBps: { type: "integer", description: "How far under the stop the sale may go (the order's floor): 200, 500, 1000 or 2000. The owner's slippage cap applies: more is refused, and no stop is placed while the cap is under 200. Default 500, or the largest of these the cap allows." }, expiryBlocks: { type: "integer", description: "Blocks until it expires (720 a day); 0 or omitted: the longest." }, ergopay: P.ergopay }, ["sell", "buy", "amount", "stop"]),
     run: async (args, ctx) => {
       allowAction(ctx, "stop");
       const sell = assetId(args, "sell");
       const buy = assetId(args, "buy");
       allowTokens(ctx, sell, buy);
+      if ((sell === ERG_ID) === (buy === ERG_ID)) throw new PolicyRefusal("a stop is between ERG and a token: one side must be ERG");
       const amount = rawAmount(args, "amount");
       const expiryBlocks = wholeNumber(args, "expiryBlocks", 0, 0, 3 * 262_800);
+      // The room under the stop is slippage like any other: the owner's cap bounds it, and it is always
+      // asked for by number (left out, the endpoint would take its own default of 500).
+      const cap = ctx.config.maxSlippageBps;
+      const askedBps = args.slippageBps != null && args.slippageBps !== "" ? wholeNumber(args, "slippageBps", null, 0, 5_000) : null;
+      if (askedBps != null && askedBps > cap) throw new PolicyRefusal(`slippage ${askedBps} bps is over the owner's cap of ${cap} bps`);
+      if (cap < STOP_SLIPPAGE_STEPS[0]) throw new PolicyRefusal(`a stop needs room of at least ${STOP_SLIPPAGE_STEPS[0]} bps under its stop price; the owner's slippage cap is ${cap} bps, so no stop is placed. Nothing was built: only the owner can raise the cap.`);
+      const slippageBps = askedBps ?? ([...STOP_SLIPPAGE_STEPS].reverse().find((bps) => bps <= cap && bps <= STOP_SLIPPAGE_DEFAULT) as number);
+      // The prices as the agent wrote them (TOKEN per ERG), in the order's own terms: raw taken per raw given.
+      const tokenDecimals = ctx.config.tokens.get(sell === ERG_ID ? buy : sell) as number;
+      const askedPrice = (value: unknown, what: string): Ratio => {
+        const perErg = priceRatio(String(value ?? "").trim(), 9, tokenDecimals);
+        if (!perErg) throw new PolicyRefusal(`${what} must be a positive decimal with at most 12 places, as text`);
+        return sell === ERG_ID ? perErg : { num: perErg.den, den: perErg.num };
+      };
+      const askedStop = askedPrice(args.stop, "stop");
+      const askedTp = args.takeProfit ? askedPrice(args.takeProfit, "takeProfit") : null;
       preflightErg(ctx, sell, amount);
-      const request: Args = { sell, buy, amount: amount.toString(), stop: String(args.stop ?? ""), expiryBlocks, ...(args.takeProfit ? { takeProfit: String(args.takeProfit) } : {}), ...(args.slippageBps != null ? { slippageBps: wholeNumber(args, "slippageBps", null, 0, 5_000) } : {}) };
+      const request: Args = { sell, buy, amount: amount.toString(), stop: String(args.stop ?? "").trim(), expiryBlocks, slippageBps, ...(args.takeProfit ? { takeProfit: String(args.takeProfit).trim() } : {}) };
       if (args.ergopay === true) return viaErgoPay(ctx, "build_stop_order", request);
       const built = await ctx.remote.call("build_stop_order", { ...request, ...wallet(ctx.config), minerFee: Number(ORDER_MINER_FEE) });
       const quote = built?.quote ?? {};
@@ -695,22 +728,37 @@ export const ACTION_TOOLS: readonly ActionTool[] = [
         if (!r || !/^[1-9]\d*$/.test(String(r.num)) || !/^[1-9]\d*$/.test(String(r.den))) throw new PolicyRefusal("nothing was signed: the stop's terms cannot be read");
         return { num: BigInt(String(r.num)), den: BigInt(String(r.den)) };
       };
-      if (!same(quote.assetIn, sell) || !same(quote.assetOut, buy) || !same(quote.amountInRaw, amount) || !Number.isInteger(quote.confirmBlocks)) throw new PolicyRefusal("nothing was signed: the stop's quote is not for this request");
+      if (!same(quote.assetIn, sell) || !same(quote.assetOut, buy) || !same(quote.amountInRaw, amount) || !Number.isInteger(quote.confirmBlocks) || quote.slippageBps !== slippageBps) throw new PolicyRefusal("nothing was signed: the stop's quote is not for this request");
       if (Boolean(args.takeProfit) !== Boolean(quote.tp)) throw new PolicyRefusal("nothing was signed: the stop's quote is not for this request");
+      const stop = ratio(quote.stop);
+      const floor = ratio(quote.floor);
+      const tp = quote.tp ? ratio(quote.tp) : null;
+      // The quote's own terms, read here before the order box is: the stop and the take profit are the
+      // prices asked, and the floor is the stop less exactly the room asked for (the endpoint's floorOf).
+      if (!sameRatio(stop, askedStop)) throw new PolicyRefusal("nothing was signed: the stop of the quote is not the price asked");
+      if (tp && (!askedTp || !sameRatio(tp, askedTp))) throw new PolicyRefusal("nothing was signed: the take profit of the quote is not the price asked");
+      if (floor.num * stop.den * 10_000n !== stop.num * BigInt(10_000 - slippageBps) * floor.den) throw new PolicyRefusal(`nothing was signed: the floor is not the stop less ${slippageBps} bps`);
+      // floor < stop < market < take profit, each way round: a stop the market has crossed sells at once,
+      // down to its floor. The market is the endpoint's number (the quote's); the order box holds none.
+      const m = quote.market as { num?: unknown; den?: unknown } | null | undefined;
+      if (!m || !/^[1-9]\d*$/.test(String(m.num)) || !/^[1-9]\d*$/.test(String(m.den))) throw new PolicyRefusal("nothing was signed: the quote names no market price to compare the stop with");
+      const market = { num: BigInt(String(m.num)), den: BigInt(String(m.den)) };
+      if (!belowRatio(stop, market)) throw new PolicyRefusal("nothing was signed: the stop is not below the market in what the order gets for a unit sold, so it would trigger at once");
+      if (tp && !belowRatio(market, tp)) throw new PolicyRefusal("nothing was signed: the take profit is not above the market in what the order gets for a unit sold, so it would fill at once");
       const net = flows(ctx, built.unsigned, v3OrderRule({
         owner: ctx.config.address,
         givenId: sell,
         takenId: buy,
         givenRaw: amount,
-        price: ratio(quote.floor),
+        price: floor,
         priceRule: "exact",
         expiryBlocks: limitExpiryBlocks(expiryBlocks),
         executors: OUR_EXECUTORS,
-        protect: { stop: ratio(quote.stop), tp: quote.tp ? ratio(quote.tp) : null, confirmBlocks: quote.confirmBlocks },
+        protect: { stop, tp, confirmBlocks: quote.confirmBlocks },
         minerFee: ORDER_MINER_FEE,
         ergExtra: orderSignErg(sell),
       }), "the stop");
-      return finish(ctx, { kind: "stop", summary: `stop: sell ${amount} of ${sell.slice(0, 8)} at ${quote.stopPrice}, floor ${quote.floorPrice}`, unsigned: built.unsigned, net, extra: { orderId: built.orderId ?? null, stopPrice: quote.stopPrice, floorPrice: quote.floorPrice, takeProfitPrice: quote.tpPrice ?? null } });
+      return finish(ctx, { kind: "stop", summary: `stop: sell ${amount} of ${sell.slice(0, 8)} at ${quote.stopPrice}, floor ${quote.floorPrice}`, unsigned: built.unsigned, net, extra: { orderId: built.orderId ?? null, stopPrice: quote.stopPrice, floorPrice: quote.floorPrice, takeProfitPrice: quote.tpPrice ?? null, slippageBps } });
     },
   },
   {

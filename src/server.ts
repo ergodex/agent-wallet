@@ -1,9 +1,10 @@
 /**
  * The local MCP server's logic, apart from its transport (stdio.ts): the tools an agent sees and what a
- * call does. Read tools of the remote endpoint pass through as they are; the remote build_* tools and
- * submit_signed_tx are NOT offered: the only way to a signature is an action of actions.ts, which checks
- * the transaction and the owner's limits first.
+ * call does. Read tools of the remote endpoint (get_*, find_*, list_*) pass through as they are; nothing
+ * else of it is offered, the remote build_* tools and submit_signed_tx least of all: the only way to a
+ * signature is an action of actions.ts, which checks the transaction and the owner's limits first.
  */
+import { homedir } from "node:os";
 import { ACTION_TOOLS, PolicyRefusal, type ActionContext, type ActionTool } from "./actions.ts";
 import { ergToNano } from "./config.ts";
 import { VERSION } from "./defaults.ts";
@@ -24,9 +25,46 @@ export const instructions = (ctx: ActionContext) => [
   "Amounts are raw integers as strings (human amount x 10^decimals; ERG has 9). Trade by token id, never by ticker alone.",
 ].join(" ");
 
-/** Remote tools an agent may call directly: everything that only reads. */
+/**
+ * Remote tools an agent may call directly: the ones that only read, by the names the endpoint gives its
+ * read tools. A list of what is let through, not of what is hidden: a tool the endpoint adds later under
+ * another name (a build, a relay, anything that writes) is not offered until it is named here.
+ */
+const READ_TOOL = /^(?:get|find|list)_[a-z0-9_]+$/;
 export function passThrough(tool: RemoteTool): boolean {
-  return !tool.name.startsWith("build_") && tool.name !== "submit_signed_tx";
+  return typeof tool.name === "string" && READ_TOOL.test(tool.name);
+}
+
+/**
+ * A text for the model without this machine's file paths: where the wallet, its password or its state
+ * live is the owner's business, and an error of the file system names them. `known`: directories
+ * taken out whatever they look like (spaces included); beyond them anything shaped like a local path
+ * (two segments or more, absolute or from ~ or a dot). Addresses of the network keep their paths.
+ */
+const LOCAL_PATH = /(?<![\w:/.~@-])(?:~|\.{1,2})?(?:\/[^\s/"'`()<>,;:*?|]+){2,}\/?/g;
+export function withoutPaths(text: string, known: readonly (string | null | undefined)[] = []): string {
+  let out = text;
+  const dirs = [...new Set(known.filter((dir): dir is string => typeof dir === "string" && dir.length > 1))].sort((a, b) => b.length - a.length);
+  for (const dir of dirs) {
+    for (let at = out.indexOf(dir); at >= 0; at = out.indexOf(dir, at)) {
+      // Inside a longer word or an address of the network it is not this directory.
+      if (at > 0 && /[\w:/.~@-]/.test(out[at - 1])) {
+        at += 1;
+        continue;
+      }
+      const rest = /^[^\s"'`()<>,;:*?|]*/.exec(out.slice(at + dir.length)) as RegExpExecArray;
+      out = `${out.slice(0, at)}<path>${out.slice(at + dir.length + rest[0].length)}`;
+      at += "<path>".length;
+    }
+  }
+  return out.replace(LOCAL_PATH, "<path>");
+}
+
+/** An error's text as the model may read it: the signer's secrets out (redact), this machine's paths out, cut short. */
+export function errorText(ctx: ActionContext, error: unknown, fallback: string, max = 200): string {
+  const text = error instanceof Error ? error.message : fallback;
+  const clean = ctx.redact ? ctx.redact(text) : text;
+  return withoutPaths(clean, [ctx.config.stateDir, ctx.config.walletDir, ctx.config.linkDir, homedir()]).slice(0, max);
 }
 
 export async function listTools(ctx: ActionContext): Promise<unknown[]> {
@@ -53,9 +91,10 @@ export async function callTool(ctx: ActionContext, name: string, args: Record<st
     if (!remote || !passThrough(remote)) return answer(`unknown tool: ${name.slice(0, 60)}`, true);
     return answer(await ctx.remote.call(name, args));
   } catch (error) {
-    if (error instanceof PolicyRefusal || error instanceof RemoteRefusal) return answer(error.message, true);
+    // A refusal's own words, whole; any other error cut short. Neither names a file of this machine.
+    if (error instanceof PolicyRefusal || error instanceof RemoteRefusal) return answer(errorText(ctx, error, "refused", 2_000), true);
     ctx.log?.({ type: "agent_error", tool: name, error: error instanceof Error ? error.message.slice(0, 200) : "error" });
-    return answer(error instanceof Error ? `failed: ${error.message.slice(0, 200)}` : "failed", true);
+    return answer(error instanceof Error ? `failed: ${errorText(ctx, error, "failed")}` : "failed", true);
   }
 }
 
@@ -149,7 +188,7 @@ export async function handleMessage(ctx: ActionContext, message: unknown): Promi
       try {
         return result({ tools: await listTools(ctx) });
       } catch (error) {
-        return { jsonrpc: "2.0", id: request.id, error: { code: -32000, message: `the remote endpoint is not reachable: ${error instanceof Error ? error.message.slice(0, 160) : "error"}` } };
+        return { jsonrpc: "2.0", id: request.id, error: { code: -32000, message: `the remote endpoint is not reachable: ${errorText(ctx, error, "error", 160)}` } };
       }
     case "tools/call": {
       const args = params.arguments == null ? {} : params.arguments;

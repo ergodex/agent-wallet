@@ -137,7 +137,10 @@ you do this with an app that has a shell on your machine.
    name.
 5. **An order is the pinned contract.** A limit order, stop, smart order or DCA plan must stand
    under the known order contract with this wallet as owner and payout, the exact price, amount and
-   expiry asked for, and only the known executors.
+   expiry asked for, and only the known executors. A stop is read further: its stop price and take
+   profit are the prices the agent asked for, its floor is the stop less the slippage (your slippage
+   cap bounds it), and the stop is still on the far side of the quoted market, so it does not trigger
+   the moment it is placed.
 6. **The price is recomputed.** For a swap on a constant-product pool the wallet reads the pool box
    that the transaction itself spends and computes x * y = k with the pool's fee. A quote further
    under that than your slippage cap is refused. A route through a venue it cannot price this way is
@@ -161,8 +164,15 @@ A refusal is an answer to the agent with its reason. Nothing is signed.
 - **Show the key or the 24 words to the agent.** They never appear in an answer, a log line or an
   error. `wallet export` works only at a terminal.
 - **Sign in dry run**, or while the stop is on, or with a keystore whose seal is broken.
-- **Call the endpoint's raw build or submit tools** on the agent's behalf. The agent gets the read
-  tools and the wallet's own checked actions, nothing else.
+- **Call the endpoint's raw build or submit tools** on the agent's behalf. The agent gets the
+  wallet's own checked actions and the endpoint's read tools (`get_`, `find_`, `list_`), nothing
+  else. A tool the endpoint adds under another name is not passed on.
+- **Hand out an ErgoPay link**, unless you allowed it. A link is approved by a person in a wallet of
+  their own, outside these limits, so it is off until you set `--ergopay yes`.
+- **Take the password from an environment variable.** It comes from a file only you can read, from
+  a systemd credential, or from your keyboard.
+- **Tell the agent where your files are.** Errors that go back to the model carry no local paths.
+- **Talk to the endpoint over plain http**, except on the machine itself (a server of your own).
 
 ### What it cannot protect you from
 
@@ -171,19 +181,23 @@ A refusal is an answer to the agent with its reason. Nothing is signed.
 - **A wrong price for a token it sells.** Limits are counted in ERG. When the wallet gives a token,
   its value in ERG comes from the ErgoDEX endpoint's quote. The pool price check does not depend on
   that quote, but the ERG count of a token sale does.
-- **An unfair order price.** A swap's price is recomputed from the pool. An order is different: the
-  floor of a stop, a smart order or a DCA plan comes from the endpoint's quote, and ErgoDEX's
-  executor fills it. The wallet checks that the order is the pinned contract with exactly those terms
-  and only the known executors. It does not check that the terms are a fair price.
+- **An unfair order price.** A swap's price is recomputed from the pool. An order is different:
+  ErgoDEX's executor fills it later, and the wallet cannot know the price then. The guaranteed
+  minimum of a smart order and the price cap of a DCA plan come from the endpoint's quote. A stop's
+  floor is tied to the stop you asked for and to your slippage cap, but "the market has not crossed
+  the stop yet" is judged with the market price the endpoint quotes. In every case the wallet checks
+  that the order is the pinned contract with exactly those terms and only the known executors. It
+  does not check that the terms are a fair price.
 - **A stolen or shared machine.** In live mode the keystore and its password are both on the
   machine. Whoever can read your files, or run commands as your user, owns the wallet. This includes
   an AI app with a shell: Claude Code and similar tools can read the password file and the
   keystore, so no limit in code holds against them. With such an app, stay in dry run, or run the
   wallet under a separate OS user and connect over HTTP (see [HTTP mode](#http-mode)).
 - **A lost keystore without the 24 words.** There is no recovery besides the words.
-- **ErgoPay links.** An action called with `ergopay: true` returns a link for a person to approve in
-  a mobile wallet. That is a signature by you, in your own wallet, outside these limits. Read the
-  transaction in the wallet before you approve it.
+- **ErgoPay links, once you allow them.** They are off by default. With `--ergopay yes` an action
+  called with `ergopay: true` returns a link for a person to approve in a mobile wallet. That is a
+  signature by you, in your own wallet, outside these limits: the agent could hand you a transaction
+  this wallet would have refused. Read it in the wallet before you approve it.
 - **Dust.** Anyone can send boxes and tokens to the wallet's address. With 500 boxes or more, or more
   than 100 different tokens, `wallet sweep` refuses. The funds are safe: restore the 24 words in a
   regular wallet and move them there.
@@ -201,7 +215,7 @@ Set at creation, changed with `wallet policy-set`. Defaults in the last column.
 | `--max-erg-per-tx` | Most ERG one transaction may take out of the wallet, tokens valued in ERG | 1 |
 | `--max-erg-per-day` | Most ERG in any 24 hours | 5 |
 | `--max-tx-per-day` | Most transactions in any 24 hours | 20 |
-| `--max-slippage-bps` | Highest slippage the agent may ask for (100 = 1 %) | 100 |
+| `--max-slippage-bps` | Highest slippage the agent may ask for (100 = 1 %). Also the room under a stop: a stop needs 200 or more | 100 |
 | `--max-price-impact-bps` | Highest price impact of a swap | 300 |
 | `--max-dca-cap-bps` | Loosest price cap of a DCA plan | 2500 |
 | `--actions` | Allowed kinds: `swap,limit,cancel,dca,stop,smart,pool` | all |
@@ -209,7 +223,8 @@ Set at creation, changed with `wallet policy-set`. Defaults in the last column.
 | `--tokens` | More tokens: `<id>:<decimals>,...` | none |
 | `--pools` | When set, a swap may spend only these pools (by pool id) | any |
 | `--unchecked-venues` | A route leg the wallet cannot price from a pool box: `refuse` or `allow` | refuse |
-| `--endpoint` | The MCP endpoint that builds transactions | `https://mcp.ergodex.io` |
+| `--ergopay` | ErgoPay links for a person to sign outside these limits: `yes` or `no` | no |
+| `--endpoint` | The MCP endpoint that builds transactions. Must be https (plain http only on `127.0.0.1`, `::1` or `localhost`) | `https://mcp.ergodex.io` |
 | `--ergoscan` | The ErgoScan API | `https://api.ergoscan.me` |
 
 To change limits:
@@ -317,7 +332,7 @@ Whoever holds the token can trade inside your limits. Treat it like a password.
 | `wallet_ledger` | What this agent signed, and the wallet's last transactions on chain |
 | `swap` | Market swap through Smart Route, one transaction |
 | `limit_order` | A limit order at a price or better |
-| `stop_order` | A stop, or an OCO with a take profit |
+| `stop_order` | A stop, or an OCO with a take profit (needs a slippage cap of 200 bps or more) |
 | `smart_order` | A large swap filled venue by venue with a guaranteed minimum |
 | `dca_plan` | An amount sold in equal parts on a schedule |
 | `cancel_order` | Cancel one of the wallet's open orders |
@@ -355,7 +370,7 @@ policy.
 | --- | --- | --- |
 | `ERGODEX_AGENT_WALLET` | `~/.ergodex-agent-wallet` | The wallet directory |
 | `ERGODEX_AGENT_MODE` | `dry-run` | `live` lets the key sign |
-| `ERGODEX_WALLET_PASSWORD_FILE` | none | The keystore password, a file only you can read. Needed in live mode |
+| `ERGODEX_WALLET_PASSWORD_FILE` | none | The keystore password, a file only you can read. Needed in live mode (or the systemd credential `wallet-password`) |
 | `ERGODEX_AGENT_HTTP_TOKEN_FILE` | none | The bearer token for `serve-http`, a file only you can read, 32 characters or more |
 | `ERGODEX_AGENT_HTTP_PORT` | `4620` | The port of `serve-http` |
 | `ERGODEX_MCP_AUTH` | none | `user:password` for an endpoint behind HTTP Basic auth. The hosted endpoint needs none |
@@ -364,8 +379,8 @@ policy.
 
 Files that hold a secret must be yours alone (`chmod 600`). The wallet refuses a keystore, password
 or token file that others can read, and a wallet directory that others can write. The password is
-also taken from `ERGODEX_WALLET_PASSWORD` when no file is set; a file is safer, because an
-environment variable ends up in app config files and process listings.
+never read from an environment variable: a variable ends up in app config files and can be read by
+other processes of the same user. Without a file, the commands that need it ask at the terminal.
 
 The wallet directory holds `keystore.json` (the encrypted key and the seal), `policy.json` (your
 limits), `ledger.json` (the last 24 hours), `history.jsonl` (every transaction it signed) and, when
@@ -373,7 +388,8 @@ stopped, `STOP`.
 
 **Other signers.** `ERGODEX_AGENT_SIGNER=node` signs with your own Ergo node's wallet instead of a
 key held here; `none` signs nothing and leaves checked unsigned transactions for you. Both take
-their address and limits from `ERGODEX_AGENT_*` variables and an approval typed at a terminal. Run
+their address and limits from `ERGODEX_AGENT_*` variables (`ERGODEX_AGENT_ERGOPAY=yes` among them)
+and an approval typed at a terminal. Run
 `ergodex-agent-wallet help` and see `src/config.ts`.
 
 ## How the key is kept

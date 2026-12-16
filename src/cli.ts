@@ -28,9 +28,11 @@
  * ~/.ergodex-agent-wallet). Policy flags: --owner ADDRESS (sweep target, only at creation)
  * --max-erg-per-tx 1 --max-erg-per-day 5 --max-tx-per-day 20 --max-slippage-bps 100
  * --max-price-impact-bps 300 --max-dca-cap-bps 2500 --actions swap,limit,... --tokens <id>:<decimals>,...
- * --verified yes|no --pools <id>,... --unchecked-venues refuse|allow --endpoint URL --ergoscan URL
+ * --verified yes|no --pools <id>,... --unchecked-venues refuse|allow --ergopay yes|no --endpoint URL
+ * --ergoscan URL
  *
- * Dry run unless ERGODEX_AGENT_MODE=live (config.ts).
+ * Dry run unless ERGODEX_AGENT_MODE=live (config.ts). The keystore password is read from a private file
+ * or the systemd credential, else typed at the terminal; never from an environment variable.
  */
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { createInterface } from "node:readline/promises";
@@ -44,11 +46,11 @@ import { callTool, listTools } from "./server.ts";
 import { runStdio } from "./stdio.ts";
 import { entropyToWords, wordsToEntropy } from "./wallet/bip39.ts";
 import { createErgoScan } from "./wallet/ergoscan.ts";
-import { assertSealed, checkPolicy, createWallet, credentialPassword, loadPassword, openWallet, policyFingerprint, resealPolicy, unseal, WalletError, type WalletPolicy } from "./wallet/store.ts";
+import { assertSealed, checkPolicy, createWallet, credentialPassword, loadPassword, openWallet, passwordConfigured, policyFingerprint, resealPolicy, unseal, WalletError, type WalletPolicy } from "./wallet/store.ts";
 import { executeSweep, prepareSweep } from "./wallet/sweep.ts";
 import { ask, askHidden, askNewPassword, requireTty } from "./wallet/tty.ts";
 
-const POLICY_FLAGS = ["owner", "endpoint", "ergoscan", "max-erg-per-tx", "max-erg-per-day", "max-tx-per-day", "max-slippage-bps", "max-price-impact-bps", "max-dca-cap-bps", "actions", "tokens", "verified", "pools", "unchecked-venues"];
+const POLICY_FLAGS = ["owner", "endpoint", "ergoscan", "max-erg-per-tx", "max-erg-per-day", "max-tx-per-day", "max-slippage-bps", "max-price-impact-bps", "max-dca-cap-bps", "actions", "tokens", "verified", "pools", "unchecked-venues", "ergopay"];
 
 /** `--name value` pairs; anything else (a positional word, an unknown flag) is refused. */
 function flags(argv: string[], known: readonly string[]): Map<string, string> {
@@ -84,6 +86,11 @@ function policyChange(given: Map<string, string>): Partial<WalletPolicy> {
   if (value("actions") != null) change.actions = (value("actions") as string).split(",").map((item) => item.trim()).filter(Boolean) as WalletPolicy["actions"];
   if (value("pools") != null) change.pools = (value("pools") as string).split(",").map((item) => item.trim()).filter(Boolean);
   if (value("unchecked-venues") != null) change.uncheckedVenues = value("unchecked-venues") as WalletPolicy["uncheckedVenues"];
+  if (value("ergopay") != null) {
+    // ErgoPay links for a person to sign in their own wallet, outside these limits: off unless the owner says yes.
+    if (value("ergopay") !== "yes" && value("ergopay") !== "no") throw new WalletError("--ergopay must be yes or no");
+    change.ergopay = value("ergopay") === "yes";
+  }
   if (value("tokens") != null || value("verified") != null) {
     const extra = (value("tokens") ?? "").split(",").map((item) => item.trim()).filter(Boolean).map((item) => {
       const match = /^([0-9a-f]{64}):(\d{1,2})$/.exec(item);
@@ -118,7 +125,7 @@ Every wallet command takes --dir <wallet directory>; the default is ERGODEX_AGEN
 ~/.ergodex-agent-wallet. Limits: --max-erg-per-tx 1 --max-erg-per-day 5 --max-tx-per-day 20
 --max-slippage-bps 100 --max-price-impact-bps 300 --max-dca-cap-bps 2500 --actions swap,limit,...
 --tokens <id>:<decimals>,... --verified yes|no --pools <id>,... --unchecked-venues refuse|allow
---endpoint URL --ergoscan URL. Dry run unless ERGODEX_AGENT_MODE=live.
+--ergopay yes|no --endpoint URL --ergoscan URL. Dry run unless ERGODEX_AGENT_MODE=live.
 `;
 
 const out = (text: string) => process.stdout.write(`${text}\n`);
@@ -158,7 +165,9 @@ async function wallet(argv: string[]): Promise<void> {
     const opened = openWallet(dir);
     out(JSON.stringify({ fingerprint: opened.fingerprint, sealedInKeystore: opened.sealed, policy: opened.policy }, null, 1));
   } else if (sub === "check") {
-    const opened = assertSealed(dir, loadPassword(process.env));
+    // The file or the credential when one is named; at a terminal without one, typed.
+    const password = passwordConfigured(process.env) || !process.stdin.isTTY ? loadPassword(process.env) : await askHidden("Keystore password: ");
+    const opened = assertSealed(dir, password);
     out(`ok: ${opened.store.address}, policy ${opened.fingerprint} sealed, files private`);
   } else if (sub === "export") {
     requireTty("wallet export", true);

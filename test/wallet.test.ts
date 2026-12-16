@@ -4,7 +4,7 @@
 // are signed only to verify the signature here.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { createECDH, createHash, createHmac, randomBytes } from "node:crypto";
 import { request } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -13,7 +13,7 @@ import { join } from "node:path";
 import { after, test } from "node:test";
 import { ErgoBoxes, Transaction } from "ergo-lib-wasm-nodejs";
 import type { ActionContext } from "../src/actions.ts";
-import { readConfig, stopFile, stopState } from "../src/config.ts";
+import { publicConfig, readConfig, stopFile, stopState } from "../src/config.ts";
 import { createContext } from "../src/context.ts";
 import { bearerMatches, loadHttpToken, startHttp } from "../src/http.ts";
 import { History, Ledger } from "../src/ledger.ts";
@@ -972,4 +972,179 @@ test("cli: stopping is one command anywhere; resuming and the Telegram link ask 
   assert.deepEqual(readdirSync(join(dir, "events")), [], "no code and no event without a terminal");
   assert.match(cli(["telegram", "bind"], w.env).err, /usage: ergodex-agent-wallet telegram link \| unlink/);
   assert.equal(JSON.parse(cli(["policy"], w.env).out).stopped, true);
+});
+
+/* ---------------- Hardening of 2026-12-16: what changed, and what must stay as it was ---------------- */
+
+/** The password of the fixture wallet: a public test phrase's key, made by the code before these changes. */
+const OLD_PASSWORD = "public test password, never a real one";
+
+/** The fixture wallet as its owner has it on disk: a private directory with the two files. */
+function oldWallet(label: string): { dir: string; passwordFile: string; env: Record<string, string> } {
+  const root = scratch(label);
+  const dir = join(root, "wallet");
+  mkdirSync(dir, { mode: 0o700 });
+  for (const name of ["keystore.json", "policy.json"]) {
+    copyFileSync(fixturePath(join("wallet-before-harden", `old-${name}`)), join(dir, name));
+    chmodSync(join(dir, name), 0o600);
+  }
+  const passwordFile = join(root, "password");
+  writeFileSync(passwordFile, `${OLD_PASSWORD}\n`, { mode: 0o600 });
+  return { dir, passwordFile, env: { ERGODEX_AGENT_SIGNER: "key", ERGODEX_AGENT_WALLET: dir, ERGODEX_AGENT_MODE: "live", ERGODEX_WALLET_PASSWORD_FILE: passwordFile } };
+}
+
+test("compatibility: a wallet sealed before these changes opens, is still sealed and signs on, with nothing re-run", async () => {
+  const old = oldWallet("old-wallet");
+  const before = [readFileSync(join(old.dir, "keystore.json"), "utf8"), readFileSync(join(old.dir, "policy.json"), "utf8")];
+  // The policy file has no field of today's, and its fingerprint is the one the old code sealed.
+  assert.equal("ergopay" in JSON.parse(before[1]), false);
+  const opened = assertSealed(old.dir, OLD_PASSWORD);
+  assert.equal(opened.fingerprint, "4c5a22f0e4c67996");
+  assert.equal(opened.store.policy, "4c5a22f0e4c67996");
+  assert.equal(opened.store.address, "9eatpGQdYNjTi5ZZLK7Bo7C3ms6oECPnxbQTRn6sDcBNLMYSCa8");
+  // Its endpoint is plain http on this machine: still taken.
+  assert.equal(opened.policy.endpoint, "http://127.0.0.1:8080/v1/mcp");
+  const config = readConfig(old.env);
+  assert.deepEqual([config.signer, config.mode, config.ergopay, config.mcpUrl], ["key", "live", false, "http://127.0.0.1:8080/v1/mcp"]);
+  assert.equal(publicConfig(config).policyApprovedByOwner, true);
+  // Live: the signer starts (the password opens the keystore, the seal holds) and signs a checked swap.
+  const tree = addressTree(opened.store.address) as string;
+  // 10 CRUX for ERG, worth 0.1 ERG here: inside the old policy's 1 ERG a transaction.
+  const f = rekey("CRUX to ERG 10 CRUX", tree);
+  const calls: Calls = { remote: [], scan: [] };
+  const ctx = createContext(old.env, config, { remote: fakeRemote({ ...liveAnswers(swapBuild(f)), get_quote: { amountOutRaw: "100000000" } }, calls), scan: fakeScan(f.unsigned.inputs, calls), now: () => NOW, write: () => undefined });
+  const sent = await run(ctx, "swap", { sell: f.shown.assetIn, buy: "ERG", amount: f.shown.amountIn });
+  assert.equal(sent.isError, false, sent.text);
+  assert.equal(sent.json.status, "sent");
+  // Nothing rewrote the owner's files.
+  assert.deepEqual([readFileSync(join(old.dir, "keystore.json"), "utf8"), readFileSync(join(old.dir, "policy.json"), "utf8")], before);
+});
+
+test("ergopay in the sealed policy: absent means off and seals as before; the owner turns it on with the password, a hand edit breaks the seal", async () => {
+  const w = makeWallet("ergopay");
+  const made = JSON.parse(readFileSync(join(w.dir, "policy.json"), "utf8"));
+  assert.equal("ergopay" in made, false, "a new wallet's policy file has the fields it always had");
+  const sealed = policyFingerprint(made);
+  // Off, said or unsaid, is one policy; on is another.
+  assert.equal(policyFingerprint({ ...made, ergopay: false }), sealed);
+  assert.notEqual(policyFingerprint({ ...made, ergopay: true }), sealed);
+  assert.throws(() => policyFingerprint(defaultPolicy(w.address, { ergopay: "yes" as never })), /ergopay must be true or false/);
+  const link = { build_swap: { kind: "swap", ergopay: { url: "ergopay://host/x" } } };
+  const off = keyContext(w, link, []);
+  assert.equal(off.ctx.config.ergopay, false);
+  const refused = await run(off.ctx, "swap", { sell: "ERG", buy: SIGUSD, amount: "1000000000", ergopay: true });
+  assert.equal(refused.isError, true);
+  assert.match(refused.text, /ErgoPay links are off for this wallet.*wallet policy-set --ergopay yes.*Nothing was built/);
+  assert.equal(off.calls.remote.length, 0);
+  // Written into the file by hand (the model, or anyone without the password): the seal is broken, nothing is signed.
+  writeFileSync(join(w.dir, "policy.json"), JSON.stringify({ ...made, ergopay: true }), { mode: 0o600 });
+  assert.equal(openWallet(w.dir).sealed, false);
+  assert.throws(() => assertSealed(w.dir, PASSWORD), /changed after the owner sealed it/);
+  writeFileSync(join(w.dir, "policy.json"), JSON.stringify(made, null, 1), { mode: 0o600 });
+  // The owner's own word, with the password: sealed, and then a link is made.
+  assert.throws(() => resealPolicy(w.dir, "not the password", { ergopay: true }, FAST), /does not open/);
+  const on = resealPolicy(w.dir, PASSWORD, { ergopay: true }, FAST);
+  assert.equal(on.policy.ergopay, true);
+  assert.notEqual(on.fingerprint, sealed);
+  assert.equal(assertSealed(w.dir, PASSWORD).fingerprint, on.fingerprint);
+  const allowed = keyContext(w, link, []);
+  assert.equal(allowed.ctx.config.ergopay, true);
+  const answer = await run(allowed.ctx, "swap", { sell: "ERG", buy: SIGUSD, amount: "1000000000", ergopay: true });
+  assert.equal(answer.json.status, "ergopay");
+  assert.equal("address" in allowed.calls.remote[0].args, false, "the agent's own address is not what signs a link");
+  // And off again is the policy it was at first.
+  assert.equal(resealPolicy(w.dir, PASSWORD, { ergopay: false }, FAST).fingerprint, sealed);
+  // The environment cannot turn it on for a key wallet.
+  assert.throws(() => readConfig({ ...w.env, ERGODEX_AGENT_ERGOPAY: "yes" }), /sealed policy file; remove ERGODEX_AGENT_ERGOPAY/);
+});
+
+test("endpoint: a policy names an https endpoint, or plain http on this machine only", () => {
+  const w = makeWallet("endpoint");
+  for (const endpoint of ["http://endpoint.example/mcp", "http://127.0.0.1.evil.example/mcp", "http://192.0.2.10:8080/mcp", "ws://127.0.0.1/mcp"]) {
+    assert.throws(() => defaultPolicy(w.address, { endpoint }), /endpoint must be an https URL/, endpoint);
+    assert.throws(() => resealPolicy(w.dir, PASSWORD, { endpoint }, FAST), /endpoint must be an https URL/, endpoint);
+    assert.throws(() => createWallet(join(scratch("endpoint-new"), "w"), { password: PASSWORD, policy: { endpoint }, scryptN: FAST }), /endpoint must be an https URL/, endpoint);
+  }
+  for (const endpoint of ["https://endpoint.example/mcp", "http://127.0.0.1:8080/mcp", "http://localhost:8080/mcp", "http://[::1]:8080/mcp"]) assert.equal(defaultPolicy(w.address, { endpoint }).endpoint, endpoint);
+});
+
+test("password: from a private file or the systemd credential, never from an environment variable", async () => {
+  const w = makeWallet("no-env-password");
+  // The variable that used to be read is refused by name, and its value is in no error.
+  for (const env of [{ ERGODEX_WALLET_PASSWORD: PASSWORD }, { ...w.env, ERGODEX_WALLET_PASSWORD_FILE: "", ERGODEX_WALLET_PASSWORD: PASSWORD }]) {
+    assert.throws(() => loadPassword(env), (error: unknown) => error instanceof WalletError && /ERGODEX_WALLET_PASSWORD is not read/.test(error.message) && !error.message.includes(PASSWORD));
+  }
+  assert.throws(() => loadPassword({}), /no keystore password: set ERGODEX_WALLET_PASSWORD_FILE/);
+  // Live mode does not start on it, whatever the variable holds.
+  const { ERGODEX_WALLET_PASSWORD_FILE: _file, ...noFile } = w.env;
+  assert.throws(() => createContext({ ...noFile, ERGODEX_WALLET_PASSWORD: PASSWORD }, readConfig(noFile), { remote: fakeRemote({}, { remote: [], scan: [] }), scan: null }), /ERGODEX_WALLET_PASSWORD is not read/);
+  // The command without a terminal: a file, or nothing.
+  const refused = cli(["wallet", "check", "--dir", w.dir], { ERGODEX_WALLET_PASSWORD: PASSWORD });
+  assert.equal(refused.code, 2);
+  assert.match(refused.err, /ERGODEX_WALLET_PASSWORD is not read/);
+  assert.equal(refused.err.includes(PASSWORD), false);
+  assert.match(cli(["wallet", "check", "--dir", w.dir], { ERGODEX_WALLET_PASSWORD_FILE: w.passwordFile }).out, /^ok: 9/);
+  const created = cli(["wallet", "create", "--dir", join(scratch("no-env-create"), "w")], { ERGODEX_WALLET_PASSWORD: PASSWORD });
+  assert.equal(created.code, 2);
+  assert.match(created.err, /ERGODEX_WALLET_PASSWORD is not read/);
+});
+
+test("paths, key wallet: a refusal about a file of this machine reaches the model without where the file is", async () => {
+  const w = makeWallet("paths");
+  const f = rekey("ERG to SigUSD 1 ERG", w.tree);
+  const { ctx } = keyContext(w, liveAnswers(swapBuild(f)), f.unsigned.inputs);
+  // The password file opens to others after the start: the signature is refused, and the text names no path.
+  chmodSync(w.passwordFile, 0o644);
+  const refused = await run(ctx, "swap", { sell: "ERG", buy: SIGUSD, amount: "1000000000" });
+  assert.equal(refused.isError, true);
+  assert.match(refused.text, /password file is readable by others/);
+  for (const part of [w.passwordFile, w.dir, tmpdir()]) assert.equal(refused.text.includes(part), false, refused.text);
+  chmodSync(w.passwordFile, 0o600);
+  // The keystore gone: the same.
+  rmSync(join(w.dir, "keystore.json"));
+  const gone = await run(ctx, "swap", { sell: "ERG", buy: SIGUSD, amount: "1000000000" });
+  assert.equal(gone.isError, true);
+  for (const part of [w.dir, tmpdir()]) assert.equal(gone.text.includes(part), false, gone.text);
+  assert.equal(JSON.stringify(await callTool(ctx, "agent_status", {})).includes(w.dir), false);
+});
+
+test("bip39: the seed is made from word bytes that are zeroed, each one, before it returns", () => {
+  const entropy = generateEntropy();
+  const expected = seedOf(entropy).toString("hex");
+  const made: Buffer[] = [];
+  const from = Buffer.from;
+  // Every buffer made from a word while the seed is derived, kept to look at afterwards.
+  (Buffer as { from: unknown }).from = function (this: unknown, ...args: unknown[]) {
+    const buffer = (from as (...a: unknown[]) => Buffer).apply(Buffer, args);
+    if (args[1] === "ascii") made.push(buffer);
+    return buffer;
+  };
+  let seed: Buffer;
+  try {
+    seed = seedOf(entropy);
+  } finally {
+    (Buffer as { from: unknown }).from = from;
+  }
+  assert.equal(seed.toString("hex"), expected, "the seed is the same seed");
+  assert.equal(made.length, 24);
+  for (const buffer of made) assert.ok(buffer.every((byte) => byte === 0), "a word's bytes are left in memory");
+});
+
+test("cli: --ergopay is a limit like the others: set at creation or by policy-set, yes or no", () => {
+  const root = scratch("cli-ergopay");
+  const passwordFile = join(root, "password");
+  writeFileSync(passwordFile, `${PASSWORD}\n`, { mode: 0o600 });
+  const env = { ERGODEX_WALLET_PASSWORD_FILE: passwordFile };
+  const plain = join(root, "plain");
+  assert.equal(cli(["wallet", "create", "--dir", plain], env).code, 0);
+  assert.equal("ergopay" in JSON.parse(cli(["wallet", "policy", "--dir", plain]).out).policy, false);
+  const on = join(root, "on");
+  assert.equal(cli(["wallet", "create", "--dir", on, "--ergopay", "yes"], env).code, 0);
+  assert.equal(JSON.parse(cli(["wallet", "policy", "--dir", on]).out).policy.ergopay, true);
+  assert.match(cli(["wallet", "check", "--dir", on], env).out, /^ok: 9/);
+  assert.match(cli(["wallet", "create", "--dir", join(root, "bad"), "--ergopay", "maybe"], env).err, /--ergopay must be yes or no/);
+  // Changing it is the owner's, at a terminal.
+  const set = cli(["wallet", "policy-set", "--dir", plain, "--ergopay", "yes"], env);
+  assert.equal(set.code, 2);
+  assert.match(set.err, /asks the owner at a terminal/);
 });

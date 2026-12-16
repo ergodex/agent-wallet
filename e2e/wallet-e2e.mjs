@@ -224,6 +224,15 @@ try {
     need(/10 ERG out of the wallet before fees; the owner's limit is 1 ERG per transaction/.test(dca), dca);
   });
 
+  await step("off unless the owner says so: an ErgoPay link, and a stop under the default slippage cap", async () => {
+    const link = await refusalOf(() => tool(client, "swap", { sell: "ERG", buy: RSN, amount: "100000000", ergopay: true }));
+    need(/ErgoPay links are off for this wallet/.test(link), link);
+    const stop = await refusalOf(() => tool(client, "stop_order", { sell: "ERG", buy: RSN, amount: "500000000", stop: "1" }));
+    need(/a stop needs room of at least 200 bps under its stop price; the owner's slippage cap is 100 bps/.test(stop), stop);
+    const status = await tool(client, "agent_status");
+    need(status.ergopayLinks === false, "ergopayLinks");
+  });
+
   await step("limit_order under the market is refused by the key's own check; one above it goes on to the build", async () => {
     const under = await refusalOf(() => tool(client, "limit_order", { sell: "ERG", buy: SIGUSD, amount: "500000000", price: "0.0001" }));
     need(/sells for less than the market pays now/.test(under), under);
