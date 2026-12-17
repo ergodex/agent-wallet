@@ -145,7 +145,8 @@ you do this with an app that has a shell on your machine.
    that the transaction itself spends and computes x * y = k with the pool's fee. A quote further
    under that than your slippage cap is refused. A route through a venue it cannot price this way is
    refused unless you allowed it. For a change to a V3 position it reads the position box the
-   transaction spends and computes the new amounts itself, the same way the ErgoDEX site does.
+   transaction spends and computes the new amounts itself, with the same position math the ErgoDEX
+   app uses.
 7. **Your limits hold.** ERG per transaction, ERG per 24 hours, transactions per 24 hours, slippage,
    price impact, the DCA price cap. The day's count is written to disk before the signature, so a
    crash counts against the day, never for it.

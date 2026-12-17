@@ -306,7 +306,10 @@ test("bip39: a wrong phrase is refused by count, word place or checksum, never e
   }
   assert.match(errors[0], /has 23/);
   assert.match(errors[1], /word 6 of the phrase is not a BIP39 English word/);
-  for (const text of errors) for (const word of [...words, "zzzzz"]) if (word.length > 4) assert.ok(!text.includes(word), "an error repeats a word");
+  // The messages' own wording holds a few BIP39 words ("phrase", "wrong", "order"): a phrase word is not
+  // echoed when it is one of those (the test failed about 1 run in 12 when the random phrase had one).
+  const wording = "a recovery phrase has or words; this one has word of the phrase is not a BIP39 English word the recovery phrase has a wrong checksum: a word is mistyped or out of order";
+  for (const text of errors) for (const word of [...words, "zzzzz"]) if (word.length > 4 && !wording.includes(word)) assert.ok(!text.includes(word), "an error repeats a word");
 });
 
 /* ---------------- EIP-3 ---------------- */

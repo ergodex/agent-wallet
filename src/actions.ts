@@ -86,7 +86,7 @@ function assetId(args: Args, key: string): string {
   const value = String(args[key] ?? "").trim();
   if (/^erg$/i.test(value)) return ERG_ID;
   const id = value.toLowerCase();
-  if (!HEX64.test(id)) throw new PolicyRefusal(`${key} must be a 64-hex token id or "ERG"`);
+  if (!HEX64.test(id)) throw new PolicyRefusal(`${key} must be a 64-hex token id or "ERG", not a ticker or a name (several tokens can share one): find the id with find_tokens`);
   return id;
 }
 
@@ -835,7 +835,7 @@ export const ACTION_TOOLS: readonly ActionTool[] = [
     name: "v3_position",
     title: "Open a Concentrated (V3) position",
     kind: "pool",
-    description: "Opens a Concentrated (V3) liquidity position: liquidity that works while the price is inside a range. Prices are whole units of tokenY for 1 whole unit of tokenX; name ONE amount, the other follows from the range and the current price. A wide range (for example half to double the current price) is the way to provide liquidity with less than the 2.4 ERG a Full range pool needs. Checked here: the position box stands under the pinned range contract with exactly the planned amounts, range and fee, the side you named is the amount you named, and the wallet gets the position's key. Afterwards v3_positions shows it by its positionId; v3_collect takes its fees, v3_adjust adds or removes, v3_close takes everything back.",
+    description: "Opens a Concentrated (V3) liquidity position: liquidity that works while the price is inside a range. With ERG in the pair, ERG is tokenX. Prices are whole units of tokenY for 1 whole unit of tokenX; feePpm is a tier of get_pool_fee_tiers; name ONE amount, the other follows from the range and the current price. A wide range (for example half to double the current price) is the way to provide liquidity with less than the 2.4 ERG a Full range pool needs. Checked here: the position box stands under the pinned range contract with exactly the planned amounts, range and fee, the side you named is the amount you named, and the wallet gets the position's key. Afterwards v3_positions shows it by its positionId; v3_collect takes its fees, v3_adjust adds or removes, v3_close takes everything back.",
     inputSchema: object({ tokenX: P.asset("First asset (ERG here when the pair has ERG)"), tokenY: P.asset("Second asset"), priceLower: { type: "string", description: "Lower bound of the range, tokenY per tokenX, whole units, as text." }, priceUpper: { type: "string", description: "Upper bound of the range, tokenY per tokenX, whole units, as text." }, amountX: P.raw("Amount of tokenX (this or amountY)"), amountY: P.raw("Amount of tokenY (this or amountX)"), feePpm: { type: "integer", description: "Pool fee in parts per million (3000 = 0.3 %)." } }, ["tokenX", "tokenY", "priceLower", "priceUpper", "feePpm"]),
     run: async (args, ctx) => {
       allowAction(ctx, "pool");
@@ -925,7 +925,7 @@ export const ACTION_TOOLS: readonly ActionTool[] = [
     name: "v3_adjust",
     title: "Add to or remove from a V3 position",
     kind: "pool",
-    description: "Adds liquidity to or removes liquidity from one of the wallet's Concentrated (V3) positions. Pass exactly one of removePercent (1 to maxRemovePercent of v3_positions: the share of the position's value that comes back; all of it is v3_close), addAmountX or addAmountY (raw amount of that side to add; the other side follows the position's own price). Checked here: the new amounts are computed again on this machine from the position box the transaction spends, as the ErgoDEX site computes them, and the position goes on under the same contract, range and fee with exactly those amounts; the wallet gives at most what the add needs, and a removal only brings back. Uncollected fees come out with any change.",
+    description: "Adds liquidity to or removes liquidity from one of the wallet's Concentrated (V3) positions. Pass exactly one of removePercent (1 to maxRemovePercent of v3_positions: the share of the position's value that comes back; all of it is v3_close), addAmountX or addAmountY (raw amount of that side to add; the other side follows the position's own price). Checked here: the new amounts are computed again on this machine from the position box the transaction spends, with the same position math the ErgoDEX app uses, and the position goes on under the same contract, range and fee with exactly those amounts; the wallet gives at most what the add needs, and a removal only brings back. Uncollected fees come out with any change.",
     inputSchema: object({ positionId: P.positionId, removePercent: { type: "integer", minimum: 1, maximum: 99, description: "Share of the position's value to take out, in percent." }, addAmountX: P.raw("Amount of tokenX to add"), addAmountY: P.raw("Amount of tokenY to add"), ergopay: P.ergopay }, ["positionId"]),
     run: async (args, ctx) => {
       allowAction(ctx, "pool");
@@ -999,9 +999,10 @@ function ownPositionBox(ctx: ActionContext, unsigned: unknown, positionId: strin
 }
 
 /**
- * The position's new reserves, computed here from the box the transaction spends with the ErgoDEX site's own
- * math (shared/position-math.ts), as the ErgoDEX endpoint's build_v3_adjust computes them from its
- * read of the same box: the transaction must leave exactly these in the position (clChangeRule).
+ * The position's new reserves, computed here from the box the transaction spends with the same position
+ * math the ErgoDEX app uses (shared/position-math.ts), as the ErgoDEX endpoint's build_v3_adjust
+ * computes them from its read of the same box: the transaction must leave exactly these in the
+ * position (clChangeRule).
  */
 function adjustedReserves(read: ClBox, change: { action: "remove"; percent: number } | { action: "add"; side: "x" | "y"; amount: bigint }): { x: bigint; y: bigint } {
   const r: Reserves = { x: read.x, y: read.y, vx: read.r4[0], vy: read.r4[1] };
@@ -1022,7 +1023,8 @@ async function poolIds(ctx: ActionContext, args: Args): Promise<{ poolId: string
   if (!HEX64.test(poolId)) throw new PolicyRefusal("poolId must be 64 hex characters");
   const listed = await ctx.remote.call("list_pools", { query: poolId, limit: 5 });
   const row = (Array.isArray(listed?.pools) ? listed.pools : []).find((pool: { poolId?: unknown }) => pool.poolId === poolId);
-  if (!row || row.venueId !== "cp-v1" || !HEX64.test(String(row.lpTokenId))) throw new PolicyRefusal("this is not a Full range (cp-v1) pool of the catalogue");
+  if (row?.venueId === "amm-v2") throw new PolicyRefusal("this is a V2 Legacy (amm-v2) pool: pool_deposit and pool_redeem take Full range (cp-v1) pools of list_pools only");
+  if (!row || row.venueId !== "cp-v1" || !HEX64.test(String(row.lpTokenId))) throw new PolicyRefusal("this is not a Full range (cp-v1) pool of the catalogue: take a cp-v1 poolId from list_pools");
   allowTokens(ctx, String(row.x.id), String(row.y.id));
   return { poolId, xId: String(row.x.id), yId: String(row.y.id), lpId: String(row.lpTokenId) };
 }

@@ -428,6 +428,11 @@ test("the local server offers its own actions and the remote's read tools, never
 
   const init = (await handleMessage(ctx, { jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18" } })) as any;
   assert.equal(init.result.serverInfo.name, "ergodex-agent-wallet");
+  assert.equal(init.result.protocolVersion, "2025-06-18");
+  // Another revision gets the newest handshake one; a stateless client's probe (server/discover) is a plain
+  // method-not-found, so a client of both eras falls back to initialize (stdio backward compatibility).
+  assert.equal(((await handleMessage(ctx, { jsonrpc: "2.0", id: 3, method: "initialize", params: { protocolVersion: "2026-07-28" } })) as any).result.protocolVersion, "2025-11-25");
+  assert.equal(((await handleMessage(ctx, { jsonrpc: "2.0", id: 4, method: "server/discover", params: {} })) as any).error.code, -32601);
   assert.equal(await handleMessage(ctx, { jsonrpc: "2.0", method: "notifications/initialized" }), null);
   const status = (await handleMessage(ctx, { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "agent_status", arguments: {} } })) as any;
   assert.equal(JSON.parse(status.result.content[0].text).mode, "dry-run");
@@ -607,7 +612,7 @@ test("pool_deposit and pool_redeem are read on the pool box the transaction spen
   assert.match((await run(made.ctx, "pool_deposit", { poolId: ids.poolId, side: deposit.args.side, amount: String(BigInt(deposit.args.typed) / 2n) })).text, /does not match the deposit/);
   // A pool the catalogue does not list as Full range.
   const other = context({}, { list_pools: { pools: [{ ...listed.pools[0], venueId: "amm-v2" }] } });
-  assert.match((await run(other.ctx, "pool_deposit", { poolId: ids.poolId, side: "x", amount: "1" })).text, /not a Full range/);
+  assert.match((await run(other.ctx, "pool_deposit", { poolId: ids.poolId, side: "x", amount: "1" })).text, /V2 Legacy \(amm-v2\) pool: pool_deposit and pool_redeem take Full range/);
 
   const redeem = ops("cp-redeem-n2t");
   const out = context({}, { list_pools: listed, build_pool_redeem: { unsigned: redeem.unsigned } });

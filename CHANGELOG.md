@@ -14,6 +14,10 @@ Manage the wallet's own Concentrated (V3) positions after they are opened.
 - ErgoPay follow-up: after an ErgoPay link the agent tells the person to say when they have
   approved it, then calls `get_ergopay_status` with the session id and reports whether the
   transaction was sent or confirmed, with its id.
+- Refusals and the handshake in step with the endpoint: a ticker in place of a token id names
+  `find_tokens`, `v3_position` says ERG is tokenX and `feePpm` is a tier of `get_pool_fee_tiers`,
+  `pool_deposit` and `pool_redeem` name a V2 Legacy pool for what it is, and an unknown protocol
+  revision gets the newest one (2025-11-25).
 - `src/shared/position-math.ts` added from the ErgoDEX application (the add and remove math of a V3
   position); `src/shared/sign-check-ops.ts` gains the application's V3 change and close rules.
 

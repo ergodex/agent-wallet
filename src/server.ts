@@ -12,7 +12,8 @@ import type { ActionOutcome, EventRow, SignedTx } from "./link.ts";
 import { RemoteRefusal, type RemoteTool } from "./remote.ts";
 
 export const LOCAL_SERVER = { name: "ergodex-agent-wallet", title: "ErgoDEX agent wallet", version: VERSION } as const;
-const PROTOCOLS = ["2025-06-18", "2025-11-25", "2025-03-26", "2024-11-05"];
+/** The handshake revisions, newest first: a client that asks for another gets the first (as the remote endpoint does). */
+const PROTOCOLS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 
 /** The Telegram link is optional and off by default (link.ts): its tool and its sentence are offered only when the owner set it up. */
 const LINK_TOOLS: ReadonlySet<string> = new Set(["link_telegram"]);
