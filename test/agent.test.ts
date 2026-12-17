@@ -641,6 +641,112 @@ test("v3_position: the position is the plan, and the plan is the amount that was
   assert.match((await run(made.ctx, "v3_position", { ...args, amountY: "5" })).text, /exactly one of amountX and amountY/);
 });
 
+/* ---------------- a V3 position after it is opened: real builds of 2026-11-11 ---------------- */
+
+const TOKEN_B = "ae399fcb751e8e247d0da8179a2bcca2aa5119fff9c85721ffab9cdc9a3cb2dd";
+/** The token/token position of the fixtures holds UNLISTED and TOKEN_B: the owner allows both. */
+const T2T_ALLOWED = { ERGODEX_AGENT_TOKENS: `${UNLISTED}:0,${TOKEN_B}:2` };
+/** What the remote list_v3_positions answers for one position of the wallet. */
+const v3Listed = (positionId: string, xId: string, yId: string) => ({ address: OWNER, positions: [{ positionId, tokenX: { id: xId }, tokenY: { id: yId } }] });
+
+test("v3_positions: the wallet's own positions through the remote list, with the wallet's address", async () => {
+  const made = context({}, { list_v3_positions: v3Listed("c".repeat(64), ERG_ID, SIGUSD) });
+  const answer = await run(made.ctx, "v3_positions", {});
+  assert.equal(answer.isError, false, answer.text);
+  assert.equal(answer.json.positions[0].positionId, "c".repeat(64));
+  assert.match(answer.json.next, /v3_collect[\s\S]*v3_adjust[\s\S]*v3_close/);
+  assert.deepEqual(made.calls.remote, [{ name: "list_v3_positions", args: { address: OWNER } }]);
+  const none = context({}, { list_v3_positions: { address: OWNER, positions: [], note: "... build_v3_position." } });
+  const empty = (await run(none.ctx, "v3_positions", {})).json;
+  assert.deepEqual(empty.positions, []);
+  assert.match(empty.note, /holds no Concentrated \(V3\) position[\s\S]*v3_position\./);
+});
+
+test("v3_collect: the fees of the wallet's own position, checked on the position box the transaction spends", async () => {
+  const f = ops("cl-collect-t2t");
+  const positionId = f.args.positionId as string;
+  const answers = { list_v3_positions: v3Listed(positionId, UNLISTED, TOKEN_B), build_v3_collect: { unsigned: f.unsigned, positionId } };
+  const made = context(T2T_ALLOWED, answers);
+  const answer = await run(made.ctx, "v3_collect", { positionId });
+  assert.equal(answer.isError, false, answer.text);
+  assert.equal(answer.json.status, "dry-run");
+  // The fees arrive (1 of x, 21 of y); only the network fee leaves, nothing is priced.
+  assert.deepEqual(answer.json.preview.walletGets.map((row: { asset: string; raw: string }) => [row.asset, row.raw]).sort(), [[TOKEN_B, "21"], [UNLISTED, "1"]].sort());
+  assert.equal(made.calls.remote.some((call) => call.name === "get_quote"), false);
+  const build = made.calls.remote.find((call) => call.name === "build_v3_collect");
+  assert.deepEqual(build?.args, { positionId, address: OWNER, minerFee: 2_000_000 });
+  // A build that closes the position instead.
+  const other = context(T2T_ALLOWED, { ...answers, build_v3_collect: { unsigned: ops("cl-close-t2t").unsigned } });
+  assert.match((await run(other.ctx, "v3_collect", { positionId })).text, /nothing was signed: the transaction does not match the fee collection/);
+  // A token off the owner's allowlist, a position that is not the wallet's, an action the owner did not allow: nothing is built.
+  for (const [more, list, needle] of [
+    [{}, answers.list_v3_positions, /not on the owner's allowlist/],
+    [T2T_ALLOWED, { positions: [] }, /no open V3 position with this positionId[\s\S]*v3_positions/],
+    [{ ...T2T_ALLOWED, ERGODEX_AGENT_ACTIONS: "swap" }, answers.list_v3_positions, /does not allow this action \(pool\)/],
+  ] as const) {
+    const refused = context(more, { ...answers, list_v3_positions: list });
+    assert.match((await run(refused.ctx, "v3_collect", { positionId })).text, needle);
+    assert.equal(refused.calls.remote.some((call) => call.name === "build_v3_collect"), false);
+  }
+  assert.match((await run(made.ctx, "v3_collect", { positionId: "xyz" })).text, /positionId must be 64 hex/);
+});
+
+test("v3_adjust: the new reserves are computed here, from the position box the transaction spends, as the site does", async () => {
+  const remove = ops("cl-remove-t2t");
+  const positionId = remove.args.positionId as string;
+  const listed = v3Listed(positionId, UNLISTED, TOKEN_B);
+  // The site removed 10 % of this position (next 5407 / 8837): the same share, read again here, passes.
+  const out = context(T2T_ALLOWED, { list_v3_positions: listed, build_v3_adjust: { unsigned: remove.unsigned, positionId } });
+  const answer = await run(out.ctx, "v3_adjust", { positionId, removePercent: 10 });
+  assert.equal(answer.isError, false, answer.text);
+  assert.equal(answer.json.status, "dry-run");
+  assert.deepEqual(answer.json.newReserves, { x: "5407", y: "8837" });
+  assert.deepEqual(out.calls.remote.find((call) => call.name === "build_v3_adjust")?.args, { positionId, removePercent: 10, address: OWNER, minerFee: 2_000_000 });
+  assert.equal(out.calls.remote.some((call) => call.name === "get_quote"), false, "a removal only brings back");
+  // The same build for another share: it changes the position otherwise than asked.
+  assert.match((await run(out.ctx, "v3_adjust", { positionId, removePercent: 20 })).text, /does not match the change \(it changes the position otherwise than shown\)/);
+
+  // An add of 50 of x: the other side follows the position's own price (next 6082 / 9857); both tokens count against the limits.
+  const add = ops("cl-add-t2t");
+  const into = context(T2T_ALLOWED, { list_v3_positions: listed, get_quote: ONE_ERG, build_v3_adjust: { unsigned: add.unsigned, positionId } });
+  const added = await run(into.ctx, "v3_adjust", { positionId, addAmountX: "50" });
+  assert.equal(added.isError, false, added.text);
+  assert.deepEqual(added.json.newReserves, { x: "6082", y: "9857" });
+  assert.ok(added.json.preview.walletGives.some((row: { asset: string }) => row.asset === TOKEN_B), "the other side leaves the wallet too");
+  assert.match((await run(into.ctx, "v3_adjust", { positionId, addAmountX: "60" })).text, /does not match the change/);
+
+  // More than can come out while the position stays open (5 % here): the build is not signed.
+  const erg = ops("cl-remove-erg");
+  const most = context({}, { list_v3_positions: v3Listed(erg.args.positionId, ERG_ID, "e023c5f382b6e96fbd878f6811aac73345489032157ad5affb84aefd4956c297"), build_v3_adjust: { unsigned: erg.unsigned, positionId: erg.args.positionId } });
+  assert.match((await run(most.ctx, "v3_adjust", { positionId: erg.args.positionId, removePercent: 50 })).text, /nothing was signed: at most 5 % of this position can come out while it stays open[\s\S]*v3_close/);
+  // Unclear input: nothing is asked of the remote.
+  const unclear = context(T2T_ALLOWED, { list_v3_positions: listed });
+  for (const args of [{ positionId }, { positionId, removePercent: 10, addAmountY: "5" }]) assert.match((await run(unclear.ctx, "v3_adjust", args)).text, /exactly one of removePercent \(1 to 99\), addAmountX or addAmountY/);
+  assert.match((await run(unclear.ctx, "v3_adjust", { positionId, removePercent: 100 })).text, /removePercent must be a whole number from 1 to 99/);
+  assert.equal(unclear.calls.remote.length, 0);
+});
+
+test("v3_close: everything back and the key burnt; the key is not priced; a build that keeps part is stopped", async () => {
+  const f = ops("cl-close-t2t");
+  const positionId = f.args.positionId as string;
+  const answers = { list_v3_positions: v3Listed(positionId, UNLISTED, TOKEN_B), build_v3_close: { unsigned: f.unsigned, positionId } };
+  const made = context(T2T_ALLOWED, answers);
+  const answer = await run(made.ctx, "v3_close", { positionId });
+  assert.equal(answer.isError, false, answer.text);
+  assert.equal(answer.json.status, "dry-run");
+  assert.ok(answer.json.preview.walletGives.some((row: { asset: string; raw: string }) => row.asset === positionId && row.raw === "1"), "the key leaves");
+  assert.ok(answer.json.preview.walletGets.some((row: { asset: string }) => row.asset === TOKEN_B));
+  assert.equal(made.calls.remote.some((call) => call.name === "get_quote"), false);
+  // A collect handed back as the close: the position's amounts stay in it.
+  const kept = context(T2T_ALLOWED, { ...answers, build_v3_close: { unsigned: ops("cl-collect-t2t").unsigned } });
+  assert.match((await run(kept.ctx, "v3_close", { positionId })).text, /nothing was signed: the transaction does not match the close/);
+  // ErgoPay only when the owner allowed it.
+  assert.match((await run(made.ctx, "v3_close", { positionId, ergopay: true })).text, /ErgoPay links are off/);
+  const pay = context({ ...T2T_ALLOWED, ERGODEX_AGENT_ERGOPAY: "yes" }, { ...answers, build_v3_close: { ergopay: { url: "ergopay://x" } } });
+  assert.equal((await run(pay.ctx, "v3_close", { positionId, ergopay: true })).json.status, "ergopay");
+  assert.deepEqual(pay.calls.remote.find((call) => call.name === "build_v3_close")?.args, { positionId, via: "ergopay" });
+});
+
 /* ---------------- the owner's Telegram chat (link.ts, optional) ---------------- */
 
 /** A link directory as the install makes it: `events` and `control`, closed to everybody else. Removed after the run. */

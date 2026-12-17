@@ -20,8 +20,9 @@
  */
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { addressTree, checkSignature, ERG_ID, orderSignErg, swapErgExtra } from "./shared/sign-check-model.ts";
-import { cancelRule, checkFlows, clCreateRule, cpCreateRule, cpDepositRule, cpMintRule, cpRedeemRule, MINER_FEE_TREE, type RuleOf } from "./shared/sign-check-ops.ts";
+import { addressTree, checkSignature, ERG_ID, orderSignErg, swapErgExtra, type TxBox } from "./shared/sign-check-model.ts";
+import { cancelRule, checkFlows, clBox, clChangeRule, clCreateRule, clWithdrawRule, cpCreateRule, cpDepositRule, cpMintRule, cpRedeemRule, MINER_FEE_TREE, type ClBox, type RuleOf } from "./shared/sign-check-ops.ts";
+import { addAmounts, maxRemoveShare, removeAmounts, type Reserves } from "./shared/position-math.ts";
 import { LIMIT_EXECUTORS, limitExpiryBlocks, OUR_EXECUTORS, priceRatio, v3OrderRule, type Ratio } from "./shared/sign-check-orders.ts";
 import { DCA3_FLOOR_INTERVAL_BLOCKS, graceBlocks } from "./shared/dca.ts";
 import { CP_RENT_FLOOR_NANO } from "./shared/pool-floor.ts";
@@ -412,7 +413,7 @@ async function viaErgoPay(ctx: ActionContext, tool: string, args: Args): Promise
     throw new PolicyRefusal(`ErgoPay links are off for this wallet: a link is approved by a person in a wallet of their own, outside the owner's limits here, so ${how}. Nothing was built. Call the action without ergopay to go through the checks and limits.`);
   }
   const built = await ctx.remote.call(tool, { ...args, via: "ergopay" });
-  return { status: "ergopay", signed: false, ergopay: built.ergopay, note: "A person opens the link in a mobile Ergo wallet, reads the transaction and approves it there. Follow it with get_ergopay_status." };
+  return { status: "ergopay", signed: false, ergopay: built.ergopay, note: "A person opens the link in a mobile Ergo wallet, reads the transaction and approves it there. Tell them to say when they have approved it; then call get_ergopay_status with `ergopay.sessionId` and tell them whether it was sent or confirmed, with the transaction id." };
 }
 
 const same = (a: unknown, b: unknown) => String(a) === String(b);
@@ -449,6 +450,7 @@ const P = {
   asset: (what: string) => ({ type: "string", description: `${what}: a token id (64 hex) or "ERG". Must be on the owner's allowlist.` }),
   raw: (what: string) => ({ type: "string", description: `${what}, raw units as a string of digits (human amount x 10^decimals).` }),
   ergopay: { type: "boolean", description: "true: return an ErgoPay link for a person to approve in a mobile wallet instead of signing here. Off unless the owner allowed it (agent_status: ergopayLinks); refused otherwise. The link is built when the wallet opens it, with the same checks: never a way round a refusal." },
+  positionId: { type: "string", description: "The position's id (64 hex): positionId of v3_positions." },
 };
 const object = (properties: Record<string, unknown>, required: string[] = []) => ({ type: "object", properties, required, additionalProperties: false });
 
@@ -833,7 +835,7 @@ export const ACTION_TOOLS: readonly ActionTool[] = [
     name: "v3_position",
     title: "Open a Concentrated (V3) position",
     kind: "pool",
-    description: "Opens a Concentrated (V3) liquidity position: liquidity that works while the price is inside a range. Prices are whole units of tokenY for 1 whole unit of tokenX; name ONE amount, the other follows from the range and the current price. A wide range (for example half to double the current price) is the way to provide liquidity with less than the 2.4 ERG a Full range pool needs. Checked here: the position box stands under the pinned range contract with exactly the planned amounts, range and fee, the side you named is the amount you named, and the wallet gets the position's key.",
+    description: "Opens a Concentrated (V3) liquidity position: liquidity that works while the price is inside a range. Prices are whole units of tokenY for 1 whole unit of tokenX; name ONE amount, the other follows from the range and the current price. A wide range (for example half to double the current price) is the way to provide liquidity with less than the 2.4 ERG a Full range pool needs. Checked here: the position box stands under the pinned range contract with exactly the planned amounts, range and fee, the side you named is the amount you named, and the wallet gets the position's key. Afterwards v3_positions shows it by its positionId; v3_collect takes its fees, v3_adjust adds or removes, v3_close takes everything back.",
     inputSchema: object({ tokenX: P.asset("First asset (ERG here when the pair has ERG)"), tokenY: P.asset("Second asset"), priceLower: { type: "string", description: "Lower bound of the range, tokenY per tokenX, whole units, as text." }, priceUpper: { type: "string", description: "Upper bound of the range, tokenY per tokenX, whole units, as text." }, amountX: P.raw("Amount of tokenX (this or amountY)"), amountY: P.raw("Amount of tokenY (this or amountX)"), feePpm: { type: "integer", description: "Pool fee in parts per million (3000 = 0.3 %)." } }, ["tokenX", "tokenY", "priceLower", "priceUpper", "feePpm"]),
     run: async (args, ctx) => {
       allowAction(ctx, "pool");
@@ -889,7 +891,130 @@ export const ACTION_TOOLS: readonly ActionTool[] = [
       return finish(ctx, { kind: "pool", summary: `redeem ${lp} LP of pool ${ids.poolId.slice(0, 8)}`, unsigned: built.unsigned, net, unvalued: [ids.lpId] });
     },
   },
+  {
+    name: "v3_positions",
+    title: "The wallet's Concentrated (V3) positions",
+    kind: "status",
+    description: "The Concentrated (V3) positions this wallet holds, read through ErgoDEX's list_v3_positions with the wallet's own addresses: each with its positionId, pair, range and current price, whether it is in range, the pooled amounts and the uncollected fees (raw and whole units), withdrawOnly, inFlight, what can be done now and maxRemovePercent. Collect fees with v3_collect, add or remove with v3_adjust, close with v3_close.",
+    inputSchema: object({}),
+    run: async (_args, ctx) => {
+      const listed = await ctx.remote.call("list_v3_positions", wallet(ctx.config));
+      // The remote names its own build tools; here they are this wallet's actions.
+      if (!Array.isArray(listed?.positions) || listed.positions.length === 0) return { ...listed, positions: [], note: "this wallet holds no Concentrated (V3) position (a position belongs to whoever holds its key; a closed one is gone). Open one with v3_position." };
+      return { ...listed, next: "Collect fees with v3_collect, add or remove liquidity with v3_adjust (removePercent up to maxRemovePercent), take everything back with v3_close; each takes the positionId." };
+    },
+  },
+  {
+    name: "v3_collect",
+    title: "Collect the fees of a V3 position",
+    kind: "pool",
+    description: "Collects the uncollected fees of one of the wallet's Concentrated (V3) positions; the position stays open with the same amounts and range. Checked here: the transaction spends this position, the position goes on under the same contract, range and fee with exactly its amounts and no fees left, and the wallet gets the fees and gives only the network fee.",
+    inputSchema: object({ positionId: P.positionId, ergopay: P.ergopay }, ["positionId"]),
+    run: async (args, ctx) => {
+      allowAction(ctx, "pool");
+      const positionId = positionIdOf(args);
+      await ownPosition(ctx, positionId);
+      if (args.ergopay === true) return viaErgoPay(ctx, "build_v3_collect", { positionId });
+      const built = await ctx.remote.call("build_v3_collect", { positionId, ...wallet(ctx.config), minerFee: Number(ORDER_MINER_FEE) });
+      ownPositionBox(ctx, built?.unsigned, positionId);
+      const net = flows(ctx, built.unsigned, clChangeRule(positionId, ORDER_MINER_FEE), "the fee collection");
+      return finish(ctx, { kind: "pool", summary: `collect the fees of V3 position ${positionId.slice(0, 8)}`, unsigned: built.unsigned, net });
+    },
+  },
+  {
+    name: "v3_adjust",
+    title: "Add to or remove from a V3 position",
+    kind: "pool",
+    description: "Adds liquidity to or removes liquidity from one of the wallet's Concentrated (V3) positions. Pass exactly one of removePercent (1 to maxRemovePercent of v3_positions: the share of the position's value that comes back; all of it is v3_close), addAmountX or addAmountY (raw amount of that side to add; the other side follows the position's own price). Checked here: the new amounts are computed again on this machine from the position box the transaction spends, as the ErgoDEX site computes them, and the position goes on under the same contract, range and fee with exactly those amounts; the wallet gives at most what the add needs, and a removal only brings back. Uncollected fees come out with any change.",
+    inputSchema: object({ positionId: P.positionId, removePercent: { type: "integer", minimum: 1, maximum: 99, description: "Share of the position's value to take out, in percent." }, addAmountX: P.raw("Amount of tokenX to add"), addAmountY: P.raw("Amount of tokenY to add"), ergopay: P.ergopay }, ["positionId"]),
+    run: async (args, ctx) => {
+      allowAction(ctx, "pool");
+      const positionId = positionIdOf(args);
+      const given = ["removePercent", "addAmountX", "addAmountY"].filter((key) => args[key] != null && args[key] !== "");
+      if (given.length !== 1) throw new PolicyRefusal("pass exactly one of removePercent (1 to 99), addAmountX or addAmountY: a share to take out, or a raw amount of one side to add (the other side follows)");
+      const change = given[0] === "removePercent"
+        ? { action: "remove" as const, percent: wholeNumber(args, "removePercent", null, 1, 99) }
+        : { action: "add" as const, side: given[0] === "addAmountX" ? ("x" as const) : ("y" as const), amount: rawAmount(args, given[0]) };
+      const row = await ownPosition(ctx, positionId);
+      // The ERG of an add on the ERG side counts against the limit before anything is built; the rest after the build.
+      if (change.action === "add" && change.side === "x" && row.xId === ERG_ID) preflightErg(ctx, ERG_ID, change.amount);
+      const request: Args = { positionId, [given[0]]: change.action === "remove" ? change.percent : change.amount.toString() };
+      if (args.ergopay === true) return viaErgoPay(ctx, "build_v3_adjust", request);
+      const built = await ctx.remote.call("build_v3_adjust", { ...request, ...wallet(ctx.config), minerFee: Number(ORDER_MINER_FEE) });
+      const read = ownPositionBox(ctx, built?.unsigned, positionId);
+      const next = adjustedReserves(read, change);
+      const net = flows(ctx, built.unsigned, clChangeRule(positionId, ORDER_MINER_FEE, next), "the change");
+      const what = change.action === "remove" ? `remove ${change.percent} % of` : `add ${change.amount} of side ${change.side} to`;
+      return finish(ctx, { kind: "pool", summary: `${what} V3 position ${positionId.slice(0, 8)}`, unsigned: built.unsigned, net, extra: { newReserves: { x: next.x.toString(), y: next.y.toString() } } });
+    },
+  },
+  {
+    name: "v3_close",
+    title: "Close a V3 position",
+    kind: "pool",
+    description: "Closes one of the wallet's Concentrated (V3) positions: everything it holds (the pooled amounts, the uncollected fees, its small floor) comes back to the wallet and its key is burnt. Also for a position on the previous V3 contract. Checked here: the transaction spends this position, the wallet gets all it holds but the key, and gives the key and the network fee only.",
+    inputSchema: object({ positionId: P.positionId, ergopay: P.ergopay }, ["positionId"]),
+    run: async (args, ctx) => {
+      allowAction(ctx, "pool");
+      const positionId = positionIdOf(args);
+      await ownPosition(ctx, positionId);
+      if (args.ergopay === true) return viaErgoPay(ctx, "build_v3_close", { positionId });
+      const built = await ctx.remote.call("build_v3_close", { positionId, ...wallet(ctx.config), minerFee: Number(ORDER_MINER_FEE) });
+      ownPositionBox(ctx, built?.unsigned, positionId);
+      const net = flows(ctx, built.unsigned, clWithdrawRule(positionId, ORDER_MINER_FEE), "the close");
+      // The key leaves to be burnt: it has no market price, everything it stood for comes back.
+      return finish(ctx, { kind: "pool", summary: `close V3 position ${positionId.slice(0, 8)}`, unsigned: built.unsigned, net, unvalued: [positionId] });
+    },
+  },
 ];
+
+function positionIdOf(args: Args): string {
+  const id = String(args.positionId ?? "").trim().toLowerCase();
+  if (!HEX64.test(id)) throw new PolicyRefusal("positionId must be 64 hex characters: the positionId of v3_positions");
+  return id;
+}
+
+/** One of the wallet's own V3 positions by the remote list (its key in the wallet); both tokens must be on the owner's allowlist. */
+async function ownPosition(ctx: ActionContext, positionId: string): Promise<{ xId: string; yId: string }> {
+  const listed = await ctx.remote.call("list_v3_positions", wallet(ctx.config));
+  const row = (Array.isArray(listed?.positions) ? listed.positions : []).find((item: { positionId?: unknown }) => item?.positionId === positionId);
+  if (!row) throw new PolicyRefusal("this wallet holds no open V3 position with this positionId: v3_positions lists the wallet's own");
+  const [xId, yId] = [String(row.tokenX?.id ?? ""), String(row.tokenY?.id ?? "")];
+  allowTokens(ctx, xId, yId);
+  return { xId, yId };
+}
+
+/**
+ * The position box the transaction spends (not a wallet box: the wallet's key box also holds the key
+ * first), read as the contract reads it (shared/sign-check-ops.ts clBox); its tokens must be on the allowlist.
+ */
+function ownPositionBox(ctx: ActionContext, unsigned: unknown, positionId: string): ClBox {
+  const own = new Set(ownTrees(ctx.config));
+  const inputs = (unsigned as { inputs?: Box[] } | null)?.inputs;
+  const box = (Array.isArray(inputs) ? inputs : []).find((input) => input && !own.has(input.ergoTree) && input.assets?.[0]?.tokenId === positionId);
+  const read = box ? clBox(box as TxBox) : null;
+  if (!read) throw new PolicyRefusal("nothing was signed: the transaction does not spend this position");
+  allowTokens(ctx, read.xId, read.yId);
+  return read;
+}
+
+/**
+ * The position's new reserves, computed here from the box the transaction spends with the ErgoDEX site's own
+ * math (shared/position-math.ts), as the ErgoDEX endpoint's build_v3_adjust computes them from its
+ * read of the same box: the transaction must leave exactly these in the position (clChangeRule).
+ */
+function adjustedReserves(read: ClBox, change: { action: "remove"; percent: number } | { action: "add"; side: "x" | "y"; amount: bigint }): { x: bigint; y: bigint } {
+  const r: Reserves = { x: read.x, y: read.y, vx: read.r4[0], vy: read.r4[1] };
+  if (change.action === "remove") {
+    const most = Math.floor(maxRemoveShare(r) * 100);
+    if (change.percent > most) throw new PolicyRefusal(`nothing was signed: at most ${most} % of this position can come out while it stays open; v3_close takes all of it back`);
+    const out = removeAmounts(r, change.percent / 100);
+    return { x: r.x - out.dx, y: r.y - out.dy };
+  }
+  const add = addAmounts(r, change.side, change.amount);
+  if (!add) throw new PolicyRefusal("nothing was signed: this position is out of its range (one side is empty) and takes no add; open a new one with v3_position");
+  return { x: r.x + add.dx, y: r.y + add.dy };
+}
 
 /** A Full range pool's assets from the catalogue; both sides must be on the owner's allowlist. */
 async function poolIds(ctx: ActionContext, args: Args): Promise<{ poolId: string; xId: string; yId: string; lpId: string }> {

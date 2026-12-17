@@ -2,8 +2,9 @@
 
 The checks in this folder were not written for this package: they are the same code the ErgoDEX web
 application runs before a person signs a transaction, and the same pool decoders the ErgoDEX router
-uses. They were brought here from the private ErgoDEX repository (commit `6ce5fa0c`, 2026-12-16) so
-that the wallet reads a transaction the way the application does.
+uses. They were brought here from the private ErgoDEX repository (commit `6ce5fa0c`, 2026-12-16; the
+V3 additions of 0.2.0 from commit `857ecaad`, 2026-12-17) so that the wallet reads a transaction the
+way the application does.
 
 What "the same" means here: the logic of every function kept is unchanged, line for line. Three kinds
 of edits were made, and nothing else:
@@ -16,12 +17,13 @@ of edits were made, and nothing else:
 | File here | Comes from | What was kept |
 | --- | --- | --- |
 | `sign-check-model.ts` | `apps/web/app/sign-check-model.ts` | Box ids and bytes, address to tree, the swap check `checkSignature`, the fee allowances |
-| `sign-check-ops.ts` | `apps/web/app/sign-check-ops.ts` | `checkFlows` and the rules for Full range pools (mint, create, deposit, redeem), a new V3 position and a cancel |
+| `sign-check-ops.ts` | `apps/web/app/sign-check-ops.ts` | `checkFlows` and the rules for Full range pools (mint, create, deposit, redeem), V3 positions (create, collect, add or remove, close) and a cancel |
 | `sign-check-orders.ts` | `apps/web/app/sign-check-orders.ts` | The order v3 rule (limit, stop, smart order, DCA) with the pinned order contract |
 | `sigma-tree.ts` | `apps/web/app/sigma-tree.ts` | Hex and VLQ readers |
 | `hash.ts` | `apps/web/app/recipient-model.ts` | BLAKE2b and Base58 |
 | `order-erg.ts` | `apps/web/app/balance-check.ts` | The ERG an order v3 takes besides its amount |
 | `cp-math.ts` | `apps/web/app/liquidity/cp-math.ts` | Deposit and redeem arithmetic of a Full range pool |
+| `position-math.ts` | `apps/web/app/liquidity/position-math.ts` | Add and remove arithmetic of a V3 position |
 | `pool-floor.ts` | `apps/web/app/liquidity/fee-ladder-model.ts` | One constant: the ERG a Full range pool keeps |
 | `dca.ts` | `apps/api/src/dca3.ts` | Two constants and `graceBlocks` |
 | `verified-tokens.ts` | `apps/web/app/verified-tokens.ts` | The token ids, tickers and decimals of the verified list |

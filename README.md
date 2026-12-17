@@ -144,7 +144,8 @@ you do this with an app that has a shell on your machine.
 6. **The price is recomputed.** For a swap on a constant-product pool the wallet reads the pool box
    that the transaction itself spends and computes x * y = k with the pool's fee. A quote further
    under that than your slippage cap is refused. A route through a venue it cannot price this way is
-   refused unless you allowed it.
+   refused unless you allowed it. For a change to a V3 position it reads the position box the
+   transaction spends and computes the new amounts itself, the same way the ErgoDEX site does.
 7. **Your limits hold.** ERG per transaction, ERG per 24 hours, transactions per 24 hours, slippage,
    price impact, the DCA price cap. The day's count is written to disk before the signature, so a
    crash counts against the day, never for it.
@@ -339,6 +340,10 @@ Whoever holds the token can trade inside your limits. Treat it like a password.
 | `pool_create` | Open a Full range pool |
 | `pool_deposit`, `pool_redeem` | Add or withdraw Full range liquidity |
 | `v3_position` | Open a Concentrated (V3) liquidity position |
+| `v3_positions` | The wallet's own V3 positions: range, amounts, uncollected fees, what can be done now |
+| `v3_collect` | Collect the fees of a V3 position; it stays open with the same amounts |
+| `v3_adjust` | Add liquidity to or remove liquidity from a V3 position |
+| `v3_close` | Close a V3 position: everything it holds back to the wallet, its key burnt |
 
 Plus the read tools of the ErgoDEX endpoint as they are: quotes, pools, tokens, orders, prices,
 transaction status. The same tools work from a shell:
@@ -420,7 +425,7 @@ ergodex-agent-wallet version
 Then restart the AI app's connection. The wallet directory is not touched by an upgrade, and the
 keystore format is versioned. Read [`CHANGELOG.md`](CHANGELOG.md) before a new version signs for
 you: a release that changes a check says so there. To stay on a version you have reviewed, install
-it by number, for example `ergodex-agent-wallet@0.1.0`.
+it by number, for example `ergodex-agent-wallet@0.2.0`.
 
 ## Develop
 

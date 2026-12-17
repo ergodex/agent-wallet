@@ -1,14 +1,14 @@
 /**
  * The wallet's own reading of a build before it is signed (sign-check-model.ts), for what is not a
- * swap or an order: Full range pools (mint, create, deposit, redeem), a new V3 position, and every
- * cancel.
+ * swap or an order: Full range pools (mint, create, deposit, redeem), V3 positions (create, add or
+ * remove, collect, close), and every cancel.
  *
  * One reading for all, as for a swap: every input is the box it names (its BLAKE2b-256 is its id),
  * then the wallet's net change per asset (its outputs minus its inputs, on its own addresses)
  * reaches a floor: it gives at most what was asked, gets at least what was asked, pays in ERG at
  * most the miner fee and the costs named here, and no other token leaves it. Where what the wallet
- * gets back is a box of the chain the transaction spends (a pool, an order), the floor is read from
- * that box, never from the endpoint's answer. A new box the wallet's funds go into (a new pool, a
+ * gets back is a box of the chain the transaction spends (a pool, a position, an order), the floor is
+ * read from that box, never from the endpoint's answer. A new box the wallet's funds go into (a new pool, a
  * new position) must stand under the contract pinned here, hold exactly what was asked and give the
  * wallet its LP or its key. Pure: no network, no wallet.
  */
@@ -354,6 +354,13 @@ export function clBox(box: TxBox): ClBox | null {
   return { key: assets[0].tokenId, xId: erg ? ERG_ID : assets[1].tokenId, yId: assets[assets.length - 1].tokenId, x, y, feeX, feeY, r4 };
 }
 
+/** The position box the transaction spends: its key first, not a wallet box (the wallet's key box may hold the key first too). */
+function spentPosition(tx: UnsignedTx, positionId: string, wallet: WalletView): { box: TxBox; read: ClBox } | null {
+  const box = firstTokenBox(tx.inputs.filter((input) => !wallet.isOwn(input)), positionId, 1n);
+  const read = box ? clBox(box) : null;
+  return box && read ? { box, read } : null;
+}
+
 /**
  * A new V3 position: the position box (a newly minted key first: the first input's id) under the
  * pinned range contract holds exactly the plan's X and Y with no fees, at the plan's range and
@@ -378,6 +385,44 @@ export function clCreateRule(shown: { tokenX: string; tokenY: string; x: bigint;
       minerFee,
       ergExtra: CL_FLOOR,
     };
+  };
+}
+
+/**
+ * Collect (no `next`) or add / remove (`next` = the new reserves asked for): the position box it
+ * spends goes on, under the same contract and range, as the next one with no fees and exactly `next`
+ * (or the reserves it had); the wallet gets what the old box held above the next one (the fees, what
+ * comes out) and gives at most what the next one holds above the old one (what goes in).
+ */
+export function clChangeRule(positionId: string, minerFee: bigint, next?: { x: bigint; y: bigint }): RuleOf {
+  return (tx, wallet) => {
+    const spent = spentPosition(tx, positionId, wallet);
+    if (!spent) return { reason: "it does not spend the position" };
+    const box = firstTokenBox(tx.outputs, positionId, 1n, (tree) => tree === spent.box.ergoTree);
+    const read = box ? clBox(box) : null;
+    const want = next ?? { x: spent.read.x, y: spent.read.y };
+    if (!box || !read || read.xId !== spent.read.xId || read.yId !== spent.read.yId || read.feeX !== 0n || read.feeY !== 0n
+      || read.x !== want.x || read.y !== want.y || read.r4.join() !== spent.read.r4.join() || (box.assets ?? []).length !== (spent.box.assets ?? []).length) {
+      return { reason: "it changes the position otherwise than shown" };
+    }
+    const gives: Flow[] = [];
+    const gets: Flow[] = [];
+    for (const assetId of [spent.read.xId, spent.read.yId]) {
+      const delta = amountIn(spent.box, assetId) - amountIn(box, assetId);
+      if (delta > 0n) gets.push({ assetId, amount: delta });
+      if (delta < 0n) gives.push({ assetId, amount: -delta });
+    }
+    return { gives, gets, minerFee };
+  };
+}
+
+/** Close: the position box it spends comes back whole (but its key), and the wallet's key is burnt. */
+export function clWithdrawRule(positionId: string, minerFee: bigint): RuleOf {
+  return (tx, wallet) => {
+    const box = firstTokenBox(tx.inputs.filter((input) => !wallet.isOwn(input)), positionId, 1n);
+    if (!box) return { reason: "it does not spend the position" };
+    const gets = (holdings(box) ?? []).filter(([assetId]) => assetId !== positionId).map(([assetId, amount]) => ({ assetId, amount }));
+    return { gives: [{ assetId: positionId, amount: 1n }], gets, minerFee };
   };
 }
 

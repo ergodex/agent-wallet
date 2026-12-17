@@ -2,6 +2,34 @@
 
 Releases that change what the wallet checks before a signature say so under **Checks**.
 
+## 0.2.0 (2026-12-17)
+
+Manage the wallet's own Concentrated (V3) positions after they are opened.
+
+- New tools: `v3_positions` lists the positions this wallet holds (range, current price, pooled
+  amounts, uncollected fees, how much can come out); `v3_collect` collects a position's fees;
+  `v3_adjust` adds liquidity to or removes liquidity from a position; `v3_close` takes everything
+  back and burns the position's key. The last three take the `positionId` of `v3_positions` and
+  need the `pool` action kind. `v3_position` now points to them.
+- ErgoPay follow-up: after an ErgoPay link the agent tells the person to say when they have
+  approved it, then calls `get_ergopay_status` with the session id and reports whether the
+  transaction was sent or confirmed, with its id.
+- `src/shared/position-math.ts` added from the ErgoDEX application (the add and remove math of a V3
+  position); `src/shared/sign-check-ops.ts` gains the application's V3 change and close rules.
+
+**Checks**
+
+- A position is one of the wallet's own (by the endpoint's list for the wallet's addresses) and both
+  of its tokens are on the allowlist, before anything is built.
+- Collect: the transaction spends this position, the position goes on under the same contract, range
+  and fee with exactly its amounts and no fees left, and the wallet only gets the fees.
+- Add or remove: the new amounts are computed on this machine from the position box the transaction
+  spends, and the position must go on with exactly those amounts under the same contract, range and
+  fee. A removal is capped at the share that can come out while the position stays open; a position
+  out of its range takes no add. The ERG of an add counts against the limits like any other.
+- Close: the transaction spends this position, and the wallet gets everything it holds but the key
+  and gives only the key and the network fee.
+
 ## 0.1.0 (2026-12-16)
 
 The first public release.
