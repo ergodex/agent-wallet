@@ -1,0 +1,82 @@
+name: Release
+
+# Publishes by itself. A push to main whose package.json version is not on npm yet is checked,
+# published to npm with provenance, tagged v<version> and released on GitHub with that version's
+# CHANGELOG section. Every other push stops after the first step.
+#
+# npm trusted publishing: npm trusts this workflow file of this repository (set once in the
+# package's settings on npmjs.com), GitHub proves which run is asking, and no npm token is stored
+# anywhere.
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Publish a new version
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # the tag and the GitHub release
+      id-token: write # npm trusted publishing
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+      - name: A version npm does not have yet
+        id: version
+        run: |
+          name=$(node -p "require('./package.json').name")
+          version=$(node -p "require('./package.json').version")
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          if npm view "$name@$version" version > /dev/null 2>&1; then
+            echo "new=false" >> "$GITHUB_OUTPUT"
+            echo "$name $version is on npm already: nothing to publish."
+          else
+            echo "new=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: The changelog has this version
+        if: steps.version.outputs.new == 'true'
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          awk -v v="$VERSION" '$1 == "##" && $2 == v { on = 1; next } on && /^## / { exit } on' CHANGELOG.md > "$RUNNER_TEMP/notes.md"
+          test -s "$RUNNER_TEMP/notes.md" || { echo "CHANGELOG.md has no section for $VERSION"; exit 1; }
+      - name: npm 11.5.1 or newer (trusted publishing)
+        if: steps.version.outputs.new == 'true'
+        run: npm install -g npm@^11.5.1
+      - name: Install (the lockfile exactly, no scripts)
+        if: steps.version.outputs.new == 'true'
+        run: npm ci --ignore-scripts
+      - name: Type check
+        if: steps.version.outputs.new == 'true'
+        run: npm run typecheck
+      - name: Test
+        if: steps.version.outputs.new == 'true'
+        run: npm test
+      - name: Publish to npm (prepare builds dist)
+        if: steps.version.outputs.new == 'true'
+        run: npm publish --access public
+      - name: Tag and GitHub release
+        if: steps.version.outputs.new == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          if gh release view "v$VERSION" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            echo "Release v$VERSION exists already."
+          else
+            gh release create "v$VERSION" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "$VERSION" --notes-file "$RUNNER_TEMP/notes.md"
+          fi
