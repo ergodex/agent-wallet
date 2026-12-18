@@ -2,17 +2,18 @@
 
 Give an AI agent its own small wallet on [ErgoDEX](https://ergodex.io), the DEX on the
 [Ergo](https://ergoplatform.org) blockchain. You put in a little ERG and set limits. The agent
-trades inside them: swaps, limit orders, DCA plans, stops, liquidity. It cannot raise a limit, and it
-has no tool that pays an address of its choosing.
+trades inside them: swaps, limit orders, DCA plans, stops, LithosDex V2 orders, liquidity. It cannot
+raise a limit, and it has no tool that pays an address of its choosing.
 
 - **Its own key, your limits.** The wallet signs by itself, so the agent can work while you sleep.
   Every limit is checked in code, outside the model: a prompt cannot talk its way past one.
 - **It checks every transaction itself** before it signs: what leaves the wallet, where it goes, and
-  the price against the pool the transaction spends.
+  the price against the pool, position, bank or order box the transaction spends.
 - **Dry run by default.** It builds and checks, and signs nothing, until you turn live mode on.
 - **Works with any MCP client**: Claude Desktop, Claude Code, Grok Build and others over stdio, or
   over HTTP with a token for apps that take a URL.
-- **Small and readable.** One dependency (the Ergo signer, pinned). No telemetry.
+- **Small and readable.** One dependency (the Ergo signer, pinned to an exact version; see
+  [how the key is kept](#how-the-key-is-kept)). No telemetry.
 
 This is a hot wallet: its key sits on your machine so that it can sign without you. Fund it with
 what you can afford to lose, and read [the safety model](#the-safety-model) first.
@@ -140,13 +141,14 @@ you do this with an app that has a shell on your machine.
    expiry asked for, and only the known executors. A stop is read further: its stop price and take
    profit are the prices the agent asked for, its floor is the stop less the slippage (your slippage
    cap bounds it), and the stop is still on the far side of the quoted market, so it does not trigger
-   the moment it is placed.
-6. **The price is recomputed.** For a swap on a constant-product pool the wallet reads the pool box
-   that the transaction itself spends and computes x * y = k with the pool's fee. A quote further
-   under that than your slippage cap is refused. A route through a venue it cannot price this way is
-   refused unless you allowed it. For a change to a V3 position it reads the position box the
-   transaction spends and computes the new amounts itself, with the same position math the ErgoDEX
-   app uses.
+   the moment it is placed. A LithosDex V2 order must stand under the pinned V2 order contract of its
+   kind with every term as asked (see [LithosDex V2 orders](#lithosdex-v2-orders)).
+6. **The price is recomputed.** For a swap, every leg of the route is priced again on the box the
+   transaction itself spends, with that venue's own math (see [the price check](#the-price-check)). A
+   quote further under that than your slippage cap is refused, and so is one that pays more than the
+   box can. A route through a venue it cannot price this way is refused unless you allowed it. For a
+   change to a V3 position it reads the position box the transaction spends and computes the new
+   amounts itself, with the same position math the ErgoDEX app uses.
 7. **Your limits hold.** ERG per transaction, ERG per 24 hours, transactions per 24 hours, slippage,
    price impact, the DCA price cap. The day's count is written to disk before the signature, so a
    crash counts against the day, never for it.
@@ -156,6 +158,30 @@ you do this with an app that has a shell on your machine.
    the outputs are compared with the ones that were checked.
 
 A refusal is an answer to the agent with its reason. Nothing is signed.
+
+### The price check
+
+A swap's quote comes from the endpoint. The wallet does not take it on trust: each leg is priced again
+on the box the transaction spends (its content proven by its id), and that box must stand under the
+venue's pinned contract.
+
+| Venue | What the wallet computes |
+| --- | --- |
+| V2 Legacy and Full range pools | x * y = k with the pool's own fee |
+| Lithos pools | The pool's side fee off the input first, then the curve at its fee, on reserves net of pending fees. Every constant of the pool's tree must be the pinned deployment's, but the two that differ from pool to pool |
+| Concentrated (V3) ranges | The position's curve, with the protocol fee read from the V3 config box the transaction reads as a data input |
+| SigmaUSD bank | The bank's own mint or redeem quote at the rate of the oracle box the transaction reads, the 2 % fee and the reserve ratio limits included |
+| Machina orders | The order box's own fixed price |
+
+A leg on any other venue cannot be priced here and is refused under the default
+`--unchecked-venues refuse`. The refusal names the venue and suggests a smaller amount or another
+pair, which may route through venues the wallet can price.
+
+The signer is asked to read every input's contract right after the build. A route that spends a box
+whose script the bundled signer cannot read is refused at once, before the limits are counted and
+before any signature, with the venue named; the same swap with `ergopay: true` (when you allowed
+ErgoPay) or another route still works. The signer is asked, not a list of venues, so a newer signer
+lifts the refusal by itself.
 
 ### What it can never do
 
@@ -187,9 +213,11 @@ A refusal is an answer to the agent with its reason. Nothing is signed.
   ErgoDEX's executor fills it later, and the wallet cannot know the price then. The guaranteed
   minimum of a smart order and the price cap of a DCA plan come from the endpoint's quote. A stop's
   floor is tied to the stop you asked for and to your slippage cap, but "the market has not crossed
-  the stop yet" is judged with the market price the endpoint quotes. In every case the wallet checks
-  that the order is the pinned contract with exactly those terms and only the known executors. It
-  does not check that the terms are a fair price.
+  the stop yet" is judged with the market price the endpoint quotes. A LithosDex V2 order's minimum
+  is held to what the hub pools pay now, within your slippage cap, but a Lithos block fills it later
+  at that block's price. In every case the wallet checks that the order is the pinned contract with
+  exactly those terms and only the known executors. It does not check that the terms are a fair
+  price.
 - **A stolen or shared machine.** In live mode the keystore and its password are both on the
   machine. Whoever can read your files, or run commands as your user, owns the wallet. This includes
   an AI app with a shell: Claude Code and similar tools can read the password file and the
@@ -220,11 +248,11 @@ Set at creation, changed with `wallet policy-set`. Defaults in the last column.
 | `--max-slippage-bps` | Highest slippage the agent may ask for (100 = 1 %). Also the room under a stop: a stop needs 200 or more | 100 |
 | `--max-price-impact-bps` | Highest price impact of a swap | 300 |
 | `--max-dca-cap-bps` | Loosest price cap of a DCA plan | 2500 |
-| `--actions` | Allowed kinds: `swap,limit,cancel,dca,stop,smart,pool` | all |
+| `--actions` | Allowed kinds: `swap,limit,cancel,dca,stop,smart,pool`. A LithosDex V2 order counts as `swap`, `dca` or `limit` | all |
 | `--verified` | Allow the ErgoDEX verified token list: `yes` or `no` | yes |
 | `--tokens` | More tokens: `<id>:<decimals>,...` | none |
 | `--pools` | When set, a swap may spend only these pools (by pool id) | any |
-| `--unchecked-venues` | A route leg the wallet cannot price from a pool box: `refuse` or `allow` | refuse |
+| `--unchecked-venues` | A route leg on a venue the wallet cannot price from the boxes the transaction spends: `refuse` or `allow` | refuse |
 | `--ergopay` | ErgoPay links for a person to sign outside these limits: `yes` or `no` | no |
 | `--endpoint` | The MCP endpoint that builds transactions. Must be https (plain http only on `127.0.0.1`, `::1` or `localhost`) | `https://mcp.ergodex.io` |
 | `--ergoscan` | The ErgoScan API | `https://api.ergoscan.me` |
@@ -337,7 +365,10 @@ Whoever holds the token can trade inside your limits. Treat it like a password.
 | `stop_order` | A stop, or an OCO with a take profit (needs a slippage cap of 200 bps or more) |
 | `smart_order` | A large swap filled venue by venue with a guaranteed minimum |
 | `dca_plan` | An amount sold in equal parts on a schedule |
-| `cancel_order` | Cancel one of the wallet's open orders |
+| `lithos_order` | A LithosDex V2 protected swap: filled in a Lithos block's batch, never under its minimum |
+| `lithos_twap` | A LithosDex V2 TWAP stream: an amount sold in equal chunks over Lithos blocks, each with its own floor |
+| `lithos_limit_order` | A LithosDex V2 partial limit: rests until Lithos blocks fill it at the price or better |
+| `cancel_order` | Cancel one of the wallet's open orders; a LithosDex V2 order with `venue: "lithos-v2"` |
 | `pool_create` | Open a Full range pool |
 | `pool_deposit`, `pool_redeem` | Add or withdraw Full range liquidity |
 | `v3_position` | Open a Concentrated (V3) liquidity position |
@@ -356,6 +387,47 @@ ergodex-agent-wallet call swap '{"sell":"ERG","buy":"03faf2cb329f2e90d6d23b58d91
 ```
 
 Amounts are raw integers as strings: the amount times 10 to the token's decimals. ERG has 9.
+
+## LithosDex V2 orders
+
+LithosDex V2 orders are filled by Lithos blocks in batches, one price per side. The wallet places
+three kinds, each built by the endpoint's `build_lithos_order`, `build_lithos_twap` and
+`build_lithos_limit`:
+
+- `lithos_order`, a protected swap: all or nothing, never under its minimum, optionally open to a
+  normal block after `publicAfterBlocks` for 0.003 ERG more. Your `swap` action.
+- `lithos_twap`, a TWAP stream: `amount` in `chunks` equal parts, at least `intervalBlocks` apart, each
+  part with its own floor. Your `dca` action.
+- `lithos_limit_order`, a partial limit: rests until it is filled at `price` or better, in up to
+  `maxFills` fills. Your `limit` action.
+
+They are your existing action kinds, so no sealed policy changes. Each fill locks a 0.022 ERG
+execution fee in the order, and the whole ERG an order locks (the amount, the fees and the payout
+boxes) counts against your limits. Placing opens only once a Lithos block has settled a V2 batch;
+until then the endpoint refuses and says so.
+
+Before it signs a placement the wallet checks that exactly one output stands under the pinned V2
+order contract of the kind asked, that its cancel key (R8) is this wallet's key and its payout and
+refund go to this wallet, that the amount, the minimum, the chunks, the price, the fills, the
+interval, the expiry, the public fallback, the price drop guard and the pools are exactly the ones
+asked or quoted, that the execution fee is the quote's and at most 0.05 ERG a fill, and that the rest
+of the transaction is change to the wallet and one network fee. With its own key it then reads the hub
+pool boxes the quote names (the V2 and V1 ERG/LIT hubs, or the ErgoDEX pool LithosDex lists for the
+pair, each pinned by its NFT) by their ids on ErgoScan, proves each is the box it names and unspent,
+prices the order's amount on them, and refuses a minimum further under the best of them than your
+slippage cap. A partial limit is held to the market as `limit_order` is.
+
+**Cancel.** `cancel_order` with `venue: "lithos-v2"` takes back a V2 order (a row of
+`list_orders`'s `lithosV2Orders`); the default `auto` finds one too. The transaction must spend the
+order by its cancel path as its only box that is not the wallet's, and give everything the order
+holds back to the wallet, less the network fee and, for a chain past its first hop, its own 0.022 ERG
+exit fee. The signer reads a V2 order's contract (ErgoTree version 3, Sigma 6.0) but cannot evaluate
+it, so the wallet asks `build_cancel_order` for the transaction's reduced form as well
+(`reduced: true`, EIP-19) and its key signs that form. Before the key is opened the reduced form must be the very transaction the wallet
+checked, by the id the Ergo node gives it (context variables in the node's order), and every input
+must reduce to this wallet's key alone, with no bytes past its end. After signing, every input's
+proof is verified as this key's signature of the transaction's bytes, and the signed outputs are
+compared with the checked ones. Anything else: refused, nothing signed.
 
 ## Telegram link (optional, off by default)
 
@@ -408,7 +480,13 @@ and an approval typed at a terminal. Run
   encryption. None of them can be edited without the password.
 - The keystore is opened for one signature at a time and the key bytes are zeroed afterwards.
 - Signing is done by [ergo-lib](https://www.npmjs.com/package/ergo-lib-wasm-nodejs), the same
-  interpreter the Ergo node runs, pinned to an exact version.
+  interpreter the Ergo node runs, pinned to an exact version: `0.29.0-alpha-2f840d3`. This is an
+  alpha build of ergo-lib (npm tag `alpha`), used on purpose: `0.28.0`, the latest release, cannot
+  read ErgoTree version 3 scripts, and the Lithos pools are such scripts, so with it the wallet could
+  not sign a route through them. The alpha reads them; the tests sign real Lithos and V3 route builds
+  with it offline and verify every proof. It cannot yet evaluate a LithosDex V2 order's script, which
+  is why a V2 cancel is signed in its reduced form (see [LithosDex V2 orders](#lithosdex-v2-orders)).
+  The version stays pinned exactly until a release reads both.
 
 ## Privacy
 
@@ -426,7 +504,7 @@ ergodex-agent-wallet version
 Then restart the AI app's connection. The wallet directory is not touched by an upgrade, and the
 keystore format is versioned. Read [`CHANGELOG.md`](CHANGELOG.md) before a new version signs for
 you: a release that changes a check says so there. To stay on a version you have reviewed, install
-it by number, for example `ergodex-agent-wallet@0.2.0`.
+it by number, for example `ergodex-agent-wallet@0.3.0`.
 
 ## Develop
 

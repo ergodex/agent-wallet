@@ -1,24 +1,25 @@
 # Code shared with the ErgoDEX application
 
 The checks in this folder were not written for this package: they are the same code the ErgoDEX web
-application runs before a person signs a transaction, and the same pool decoders the ErgoDEX router
-uses. They were brought here from the private ErgoDEX repository (commit `6ce5fa0c`, 2026-12-16; the
-V3 additions of 0.2.0 from commit `857ecaad`, 2026-12-17) so that the wallet reads a transaction the
-way the application does.
+application runs before a person signs a transaction, and the same pool, position, bank and order
+decoders the ErgoDEX router uses. They were brought here from the private ErgoDEX repository (commit
+`6ce5fa0c`, 2026-12-16; the V3 additions of 0.2.0 from commit `857ecaad`, 2026-12-17; the venue price
+checks and LithosDex V2 orders of 0.3.0 from commit `a54b2f0f`, 2026-12-18) so that the wallet reads a
+transaction the way the application does.
 
 What "the same" means here: the logic of every function kept is unchanged, line for line. Three kinds
 of edits were made, and nothing else:
 
 1. Parts the wallet never calls were left out (browser wallet helpers, the checks of screens an agent
-   has no tool for, venues the wallet does not price).
+   has no tool for, venues the wallet does not price, the builders of transactions it only reads).
 2. Imports point at this folder.
 3. Comments were rewritten for readers outside the project.
 
 | File here | Comes from | What was kept |
 | --- | --- | --- |
 | `sign-check-model.ts` | `apps/web/app/sign-check-model.ts` | Box ids and bytes, address to tree, the swap check `checkSignature`, the fee allowances |
-| `sign-check-ops.ts` | `apps/web/app/sign-check-ops.ts` | `checkFlows` and the rules for Full range pools (mint, create, deposit, redeem), V3 positions (create, collect, add or remove, close) and a cancel |
-| `sign-check-orders.ts` | `apps/web/app/sign-check-orders.ts` | The order v3 rule (limit, stop, smart order, DCA) with the pinned order contract |
+| `sign-check-ops.ts` | `apps/web/app/sign-check-ops.ts` | `checkFlows` and the rules for Full range pools (mint, create, deposit, redeem), V3 positions (create, collect, add or remove, close), a cancel and a LithosDex V2 cancel |
+| `sign-check-orders.ts` | `apps/web/app/sign-check-orders.ts` | The order v3 rule (limit, stop, smart order, DCA) with the pinned order contract, and the LithosDex V2 order rule |
 | `sigma-tree.ts` | `apps/web/app/sigma-tree.ts` | Hex and VLQ readers |
 | `hash.ts` | `apps/web/app/recipient-model.ts` | BLAKE2b and Base58 |
 | `order-erg.ts` | `apps/web/app/balance-check.ts` | The ERG an order v3 takes besides its amount |
@@ -29,17 +30,30 @@ of edits were made, and nothing else:
 | `verified-tokens.ts` | `apps/web/app/verified-tokens.ts` | The token ids, tickers and decimals of the verified list |
 | `venues/sigma.ts` | `packages/venues/src/sigma.ts` | Reading an ErgoTree's template |
 | `venues/types.ts` | `packages/venues/src/types.ts` | The pool state of a constant-product pool |
-| `venues/amm-v2/` | `packages/venues/src/amm-v2/` | The V2 pool decoder and its two templates |
+| `venues/amm-v2/` | `packages/venues/src/amm-v2/` | The V2 pool decoder and its two templates; `amountOut` and `applySlippage` of the quote |
 | `venues/cp-v1/` | `packages/venues/src/cp-v1/` | The Crux Full range pool decoder and its trees |
+| `venues/lithos/` | `packages/venues/src/lithos/` | The LithosDex pool decoder, its pinned trees and the swap math (`lithosSwapOut`) |
+| `venues/clmm-v3/` | `packages/venues/src/clmm-v3/` | The V3 position reader, the curve (`quoteExactIn`) and the protocol fee (`parseClProtocolConfig`, `quoteForBudget`) |
+| `venues/stables/` | `packages/venues/src/stables/` | The SigmaUSD bank and oracle readers and the bank's own quote |
+| `venues/machina/` | `packages/venues/src/machina/` | The Machina order reader and the fill planner (`planMachinaFill`) |
+| `venues/routing/` | `packages/venues/src/routing/` | The bank and Machina as route venues: `sigmaUsdRouteAction`, `exactInputQuote`, `machinaSide`, `quoteMachinaRoute` |
+| `venues/lithos-v2-orders/` | `packages/venues/src/lithos-v2-orders/` | The LithosDex V2 order trees, the register decoders, the order reader and cancel info, the full-range pool reader and its protected-fee output |
+| `venues/extension-order.ts` | `packages/venues/src/extension-order.ts` | Context variables in the Ergo node's order, for the id the node gives a transaction |
 
-Three lines of code differ from their source on purpose:
+Three things differ from their source on purpose:
 
-- `venues/amm-v2/decode.ts`: a box under any other contract decodes to `null`. The source goes on to
-  try one more venue there; the wallet's price check takes only V2 and Full range pools, so the
-  answer for such a box is a refusal either way.
-- `venues/types.ts`: the pool state's `venueId` names the two venues kept.
 - `venues/cp-v1/templates.ts`: BLAKE2b comes from `hash.ts` instead of a library, so the package
   keeps one dependency. `test/package.test.ts` checks the hashes it gives against the pinned ones.
+- `venues/stables/parse.ts`: `longRegister` reads a register's Long and encodes the value again with
+  `sigma.ts`, where the source decodes and encodes with `@fleet-sdk/serializer`, so the package keeps
+  one dependency. It takes and refuses the same registers: the value in its one shortest encoding,
+  nothing after it. `test/package.test.ts` runs it on real and malformed registers.
+- `venues/lithos-v2-orders/constants.ts`: the V2 hub's NFT is declared here; the source takes it from
+  the LithosDex V2 pools module, which the wallet does not need.
+
+The tests carry the endpoint's side of LithosDex V2 orders in `test/fixtures/lithos-v2-api.ts` (how an
+order box and a cancel are built, the settlement singleton, the hubs' quotes), from the same source:
+the wallet only reads those, so they are not in this folder.
 
 The Crux contracts and the constants named after crux-boxes come from Crux Finance's code.
 

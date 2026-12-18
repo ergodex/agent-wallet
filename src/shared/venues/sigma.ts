@@ -1,7 +1,9 @@
 /**
  * An ErgoTree read just far enough to find its template: the expression after the segregated
- * constants, by which a pool contract is recognised (amm-v2/decode.ts). Only the constant types the
- * known pool trees use are read; anything else throws.
+ * constants, by which a pool or order contract is recognised (amm-v2/decode.ts, lithos/decode.ts,
+ * machina/decode.ts). Only the constant types the known trees use are read; anything else throws.
+ * Besides, the few constants a Machina fill's successor carries are written here (machina/exchange.ts),
+ * and a Long is encoded to compare a register with (stables/parse.ts).
  */
 
 const PROVE_DLOG = 0xcd;
@@ -41,6 +43,35 @@ export function readVlq(buf: Uint8Array, i: number): [bigint, number] {
     shift += 7n;
   }
   throw new Error("vlq");
+}
+
+export function writeVlq(n: bigint): Uint8Array {
+  if (n < 0n) throw new Error("negative vlq");
+  const out: number[] = [];
+  for (;;) {
+    let b = Number(n & 0x7fn);
+    n >>= 7n;
+    if (n > 0n) out.push(b | 0x80);
+    else {
+      out.push(b);
+      return Uint8Array.from(out);
+    }
+  }
+}
+
+function zigzagEncode(n: bigint): bigint {
+  return n >= 0n ? n << 1n : (-n << 1n) - 1n;
+}
+
+function concat(parts: Uint8Array[]): Uint8Array {
+  const len = parts.reduce((s, p) => s + p.length, 0);
+  const out = new Uint8Array(len);
+  let i = 0;
+  for (const p of parts) {
+    out.set(p, i);
+    i += p.length;
+  }
+  return out;
 }
 
 function parseConstant(buf: Uint8Array, i: number): { raw: Uint8Array; end: number } {
@@ -91,6 +122,31 @@ export function parseTree(hex: string): ParsedTree {
     i = parsed.end;
   }
   return { header, constants, proposition: buf.slice(i, bodyEnd) };
+}
+
+export function intConstant(n: number): Uint8Array {
+  return concat([Uint8Array.of(0x04), writeVlq(zigzagEncode(BigInt(n)))]);
+}
+
+/** SBoolean: type 0x01, data byte 0x01 = true / 0x00 = false. */
+export function booleanConstant(v: boolean): Uint8Array {
+  return Uint8Array.of(0x01, v ? 0x01 : 0x00);
+}
+
+export function bigIntFromBytes(bytes: Uint8Array): bigint {
+  if (bytes.length === 0) return 0n;
+  let v = 0n;
+  for (const b of bytes) v = (v << 8n) | BigInt(b);
+  if ((bytes[0] & 0x80) !== 0) v -= 1n << BigInt(bytes.length * 8);
+  return v;
+}
+
+export function longConstant(n: bigint): Uint8Array {
+  return concat([Uint8Array.of(0x05), writeVlq(zigzagEncode(n))]);
+}
+
+export function collByteConstant(bytes: Uint8Array): Uint8Array {
+  return concat([Uint8Array.of(0x0e), writeVlq(BigInt(bytes.length)), bytes]);
 }
 
 export function templateHex(treeHex: string): string {

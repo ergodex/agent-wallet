@@ -21,7 +21,7 @@ const linked = (ctx: ActionContext) => Boolean(ctx.config.linkDir);
 const LINK_INSTRUCTION = " link_telegram gives the owner a one-tap link to get this agent's messages and its Stop button in Telegram.";
 
 export const instructions = (ctx: ActionContext) => [
-  "ErgoDEX on Ergo mainnet with a wallet. Read tools (get_*, find_*, list_*) come from ErgoDEX's API; wallet_balance, wallet_ledger and v3_positions read the wallet itself. Actions (swap, limit_order, cancel_order, dca_plan, stop_order, smart_order, pool_create, v3_position, v3_collect, v3_adjust, v3_close, pool_deposit, pool_redeem) use the wallet.",
+  "ErgoDEX on Ergo mainnet with a wallet. Read tools (get_*, find_*, list_*) come from ErgoDEX's API; wallet_balance, wallet_ledger and v3_positions read the wallet itself. Actions (swap, limit_order, cancel_order, dca_plan, stop_order, smart_order, lithos_order, lithos_twap, lithos_limit_order, pool_create, v3_position, v3_collect, v3_adjust, v3_close, pool_deposit, pool_redeem) use the wallet.",
   `Every action is built remotely, then checked on this machine against the request and the owner's limits before anything is signed; in dry-run mode nothing is signed at all. Call agent_status first: it shows the wallet, the mode, the limits and what is left of them today.${linked(ctx) ? LINK_INSTRUCTION : ""} No tool changes a limit and no tool pays an address of your choosing. A refusal names its reason; do not retry it unchanged.`,
   "Amounts are raw integers as strings (human amount x 10^decimals; ERG has 9). Trade by token id, never by ticker alone.",
 ].join(" ");

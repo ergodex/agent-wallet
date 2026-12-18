@@ -11,8 +11,15 @@
  * In dry-run mode (the default) step 3 never happens. A refusal is the action's answer; nothing is signed.
  *
  * With the agent's own key (signer "key", wallet/keysigner.ts) step 1 also proves every input box by its
- * hash and, for a swap, reads each constant-product leg's price from the pool box the transaction spends
- * (wallet/checks.ts); step 3 relays through the ErgoDEX endpoint and, when that fails, through ErgoScan.
+ * hash and, for a swap, reads each leg's price from the venue box the transaction spends (V2, Full range,
+ * Lithos and V3 pools, the SigmaUSD bank, Machina orders; wallet/checks.ts); step 3 relays through the
+ * ErgoDEX endpoint and, when that fails, through ErgoScan.
+ *
+ * LithosDex V2 orders (lithos_order, lithos_twap, lithos_limit_order) are the owner's swap, dca and limit
+ * actions: the sealed policy names no new kind. With the agent's own key a V2 order's floor is held to the
+ * market its hub pools pay now, each pool box read by id on ErgoScan; a V2 cancel is signed in the reduced
+ * form the ErgoDEX endpoint makes for it (the key's library reads the V2 order tree but cannot evaluate it),
+ * once that form is read as the very transaction checked here (wallet/key.ts reducedOf).
  *
  * What this cannot judge is the market price itself: a quote comes from the remote endpoint, and a pool
  * can be thin or pushed. The limits (and the price impact cap) bound what one transaction and one day
@@ -20,17 +27,20 @@
  */
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { addressTree, checkSignature, ERG_ID, orderSignErg, swapErgExtra, type TxBox } from "./shared/sign-check-model.ts";
-import { cancelRule, checkFlows, clBox, clChangeRule, clCreateRule, clWithdrawRule, cpCreateRule, cpDepositRule, cpMintRule, cpRedeemRule, MINER_FEE_TREE, type ClBox, type RuleOf } from "./shared/sign-check-ops.ts";
+import { addressTree, boxIdOf, checkSignature, ERG_ID, orderSignErg, swapErgExtra, type TxBox } from "./shared/sign-check-model.ts";
+import { cancelRule, checkFlows, clBox, clChangeRule, clCreateRule, clWithdrawRule, cpCreateRule, cpDepositRule, cpMintRule, cpRedeemRule, lithosV2CancelRule, MINER_FEE_TREE, type ClBox, type RuleOf } from "./shared/sign-check-ops.ts";
 import { addAmounts, maxRemoveShare, removeAmounts, type Reserves } from "./shared/position-math.ts";
-import { LIMIT_EXECUTORS, limitExpiryBlocks, OUR_EXECUTORS, priceRatio, v3OrderRule, type Ratio } from "./shared/sign-check-orders.ts";
+import { LIMIT_EXECUTORS, limitExpiryBlocks, lithosV2OrderRule, OUR_EXECUTORS, priceRatio, v3OrderRule, type Ratio } from "./shared/sign-check-orders.ts";
+import { decodeLd2Order, LD2_CANCEL_EXTENSION, ld2CancelInfo, ld2KindOfTree, type Ld2Order } from "./shared/venues/lithos-v2-orders/orders.ts";
+import { LD2_DEFAULTS } from "./shared/venues/lithos-v2-orders/constants.ts";
 import { DCA3_FLOOR_INTERVAL_BLOCKS, graceBlocks } from "./shared/dca.ts";
 import { CP_RENT_FLOOR_NANO } from "./shared/pool-floor.ts";
 import { nanoText, policyApproved, policyHash, publicConfig, stopRefusal, type ActionKind, type AgentConfig } from "./config.ts";
 import type { History, Ledger } from "./ledger.ts";
 import { CODE_LENGTH, createOffer, LINK, type EventBody, type EventRow, type SignedTx } from "./link.ts";
 import { RemoteRefusal, type Remote } from "./remote.ts";
-import { assertOwnIds, checkSwapPrice, CheckRefusal } from "./wallet/checks.ts";
+import { assertOwnIds, checkSwapPrice, CheckRefusal, ld2Priced, ld2VenueOut, VENUE_WORDS, type Ld2QuotedVenue } from "./wallet/checks.ts";
+import { nodeTxId, reducedOf, unreadableTree } from "./wallet/key.ts";
 import type { ErgoScan } from "./wallet/ergoscan.ts";
 
 /** The owner's limits or the transaction check stopped the action: nothing was signed. */
@@ -40,8 +50,12 @@ export interface ActionContext {
   config: AgentConfig;
   remote: Remote;
   ledger: Ledger;
-  /** Signs an unsigned transaction with the owner's signer; returns the signed JSON text. `prepared`: what `prepare` returned. */
-  sign: (unsigned: unknown, prepared?: unknown) => Promise<string>;
+  /**
+   * Signs an unsigned transaction with the owner's signer; returns the signed JSON text. `prepared`: what
+   * `prepare` returned. `more.reduced`: the checked transaction's reduced form (base64), which the agent's
+   * own key signs in its place (a LithosDex V2 cancel); another signer signs the transaction itself.
+   */
+  sign: (unsigned: unknown, prepared?: unknown, more?: { reduced?: string }) => Promise<string>;
   /** The key signer's last checks before a signature (signing context, the soft check on ErgoScan); throws a refusal. */
   prepare?: (unsigned: unknown) => Promise<unknown>;
   /** ErgoScan: the wallet's balance and history, the second relay and status (wallet/ergoscan.ts). */
@@ -183,6 +197,27 @@ function preflightErg(ctx: ActionContext, sell: string, amount: bigint): void {
   if (sell === ERG_ID && amount > max) throw new PolicyRefusal(`this would take ${nanoText(amount)} ERG out of the wallet before fees; the owner's limit is ${nanoText(max)} ERG per transaction`);
 }
 
+/**
+ * The agent's own key signs with the bundled WASM library: a route that spends a box whose contract the
+ * library cannot read (a newer ErgoTree version, such as Lithos pools) could only fail at the signature.
+ * Refused right after the build, before the limits are asked and before any signature, naming the
+ * venue and what works instead. The library itself is asked (key.ts unreadableTree), so this lifts by
+ * itself once a newer build reads the contract.
+ */
+function refuseUnreadable(ctx: ActionContext, unsigned: unknown, legs: unknown): void {
+  const inputs = (unsigned as { inputs?: Box[] } | null)?.inputs;
+  if (!Array.isArray(inputs)) return;
+  const found = unreadableTree(inputs);
+  if (!found) return;
+  const box = inputs[found.index];
+  // The leg whose venue box this is: a pool's NFT or a position's key first, the bank's NFT among its tokens, an order by its id.
+  const leg = (Array.isArray(legs) ? legs : []).find((item: { poolId?: unknown }) => typeof item?.poolId === "string" && (item.poolId === box.boxId || (box.assets ?? []).some((asset) => asset.tokenId === item.poolId))) as { venueId?: unknown; poolId?: string } | undefined;
+  const venue = leg ? `${VENUE_WORDS[String(leg.venueId)] ?? `a ${String(leg.venueId)} venue`} (${String(leg.poolId).slice(0, 8)}..., input ${found.index})` : `a box of another contract (input ${found.index})`;
+  ctx.log?.({ type: "agent_unreadable_contract", index: found.index, venueId: leg ? String(leg.venueId) : null, reason: found.reason });
+  const ergopay = ctx.config.ergopay ? "" : " (ErgoPay links are off for this wallet: the owner turns them on at the terminal with `ergodex-agent-wallet wallet policy-set --ergopay yes`)";
+  throw new PolicyRefusal(`nothing was signed: this route spends ${venue}, a contract this wallet's signing library cannot read yet (a newer contract version). What works instead: the same swap with ergopay: true, which a person approves in a phone wallet${ergopay}; or a smaller amount or another pair, which may route elsewhere.`);
+}
+
 /** A check of wallet/checks.ts as the action's refusal. */
 function own<T>(work: () => T): T {
   try {
@@ -233,6 +268,11 @@ interface Checked {
    */
   unvalued?: readonly string[];
   extra?: Record<string, unknown>;
+  /**
+   * The checked transaction's reduced form (base64), already read against it (key.ts reducedOf): the agent's
+   * own key signs this in its place (a LithosDex V2 cancel, whose order box its library cannot evaluate).
+   */
+  reduced?: string;
 }
 
 /**
@@ -286,7 +326,7 @@ async function finish(ctx: ActionContext, checked: Checked): Promise<Record<stri
   const entry = ledger.reserve(checked.kind, value);
   let signedText: string;
   try {
-    signedText = await ctx.sign(checked.unsigned, prepared);
+    signedText = await ctx.sign(checked.unsigned, prepared, checked.reduced != null ? { reduced: checked.reduced } : undefined);
   } catch (error) {
     ledger.release(entry);
     if (error instanceof CheckRefusal) throw new PolicyRefusal(`nothing was signed: ${error.message}`);
@@ -444,6 +484,236 @@ async function limitAgainstMarket(ctx: ActionContext, sell: string, buy: string,
   }
 }
 
+/* ---------------- LithosDex V2 orders ---------------- */
+
+/**
+ * The most execution fee a V2 order may lock per fill. The settlement's R4(6) set it to 0.022 ERG at launch
+ * and governance can raise it only behind a 2160-block timelock; past this bound the agent places nothing.
+ */
+const LD2_MAX_FEE_PER_FILL = 50_000_000n;
+/** A protected swap's public fallback fee (LithosDex's reference client's, as the endpoint builds it). */
+const LD2_PUBLIC_FEE = LD2_DEFAULTS.publicExecFeeErg;
+/** How far the build's height may be from the quote's: they are made seconds apart. */
+const LD2_HEIGHT_SLACK = 30;
+
+/** The wallet's key (its P2PK tree's 33 bytes, hex): an order's R8 and every payout's R4 are this key's. */
+function walletPk(config: AgentConfig): string {
+  const pk = /^0008cd(0[23][0-9a-f]{64})$/.exec(addressTree(config.address) ?? "")?.[1];
+  if (!pk) throw new PolicyRefusal("the wallet's address is not a key's: a LithosDex V2 order needs one");
+  return pk;
+}
+
+const digitsOf = (value: unknown, what: string): bigint => {
+  if (!/^\d{1,30}$/.test(String(value ?? ""))) throw new PolicyRefusal(`nothing was signed: the quote's ${what} cannot be read`);
+  return BigInt(String(value));
+};
+const ceilDiv = (a: bigint, b: bigint) => (a + b - 1n) / b;
+
+/** What the agent asked a V2 build for: the terms the order box must carry exactly. */
+type Ld2Asked =
+  | { kind: "swap"; sell: string; buy: string; amount: bigint; expiryBlocks: number; slippageBps: number; minOutRaw: bigint | null; publicAfterBlocks: number }
+  | { kind: "twap"; sell: string; buy: string; amount: bigint; expiryBlocks: number; slippageBps: number; minOutRaw: bigint | null; chunks: number; intervalBlocks: number }
+  | { kind: "limit"; sell: string; buy: string; amount: bigint; expiryBlocks: number; price: string; floor: bigint; maxFills: number; intervalBlocks: number };
+
+/** The policy action each V2 order is: a protected swap is a swap, a TWAP stream a DCA, a partial limit a limit. */
+const LD2_ACTION = { swap: "swap", twap: "dca", limit: "limit" } as const;
+
+/**
+ * The market a V2 order's floor is held to, by the agent's own key: what the venues the quote names pay for
+ * `amountIn` now, each read by its box id on ErgoScan (apart from the ErgoDEX endpoint) and priced here
+ * (checks.ts ld2VenueOut). The best of them is the market; a venue this wallet does not price is listed
+ * unchecked. No ErgoScan, a box it cannot give, or no venue priced: nothing is placed.
+ */
+async function ld2Market(ctx: ActionContext, venues: readonly Ld2QuotedVenue[], sell: string, buy: string, amountIn: bigint): Promise<{ out: bigint; venues: Record<string, unknown>[] }> {
+  if (!ctx.scan) throw new PolicyRefusal("nothing was signed: the agent's key prices a LithosDex V2 order's minimum on the pool boxes the quote names, read on ErgoScan, and no ErgoScan is configured for this wallet");
+  let best = 0n;
+  const rows: Record<string, unknown>[] = [];
+  for (const venue of venues) {
+    if (!ld2Priced(venue)) {
+      rows.push({ id: venue.id, kind: venue.kind, checked: false });
+      continue;
+    }
+    const boxId = String(venue.boxId ?? "");
+    if (!HEX64.test(boxId)) throw new PolicyRefusal(`nothing was signed: the quote names no box for the ${String(venue.kind)} venue ${String(venue.id).slice(0, 8)}..., so its price cannot be read here`);
+    let box: Awaited<ReturnType<ErgoScan["box"]>>;
+    try {
+      box = await ctx.scan.box(boxId);
+    } catch (error) {
+      throw new PolicyRefusal(`nothing was signed: the pool box ${boxId.slice(0, 8)}... the quote names cannot be read on ErgoScan (${error instanceof Error ? error.message.slice(0, 120) : "error"}); the agent's key places no order it cannot price`);
+    }
+    if (!box) throw new PolicyRefusal(`nothing was signed: the pool box ${boxId.slice(0, 8)}... the quote names cannot be read on ErgoScan; the agent's key places no order it cannot price`);
+    const read = own(() => ld2VenueOut(venue, box, sell, buy, amountIn));
+    rows.push({ id: venue.id, kind: venue.kind, boxId, checked: true, outRaw: read.out.toString() });
+    if (read.out > best) best = read.out;
+  }
+  if (best <= 0n) throw new PolicyRefusal("nothing was signed: none of the pools this order names can be priced here (the V2 and V1 hubs of ERG/LIT and the ErgoDEX pools Lithos lists can); the agent's key places no order it cannot price");
+  return { out: best, venues: rows };
+}
+
+/**
+ * A V2 placement as the remote built it (build_lithos_order, _twap, _limit), checked before it is signed:
+ *   1. the quote is for this request, placing is open, and its execution fee is under the sane bound;
+ *   2. exactly one output stands under a pinned V2 order tree, of the kind asked, and every term of it is the
+ *      one asked or the quote's: owner key (R8) and payout tree (R4) this wallet's, the amount, the floor
+ *      (minimum, chunk floor or limit), the chunks or fills, the interval, the expiry, the public fallback, the
+ *      fee, the pools named;
+ *   3. the transaction moves nothing else: the order box holds exactly what the contract needs, the rest is
+ *      change to the wallet's own tree and one network fee (the ErgoDEX app's lithosV2OrderRule);
+ *   4. the agent's own key holds the floor to the market the quote's pools pay now (a swap's minimum, a
+ *      stream's chunk floor: ld2Market, within the owner's slippage cap); a limit was held to it before the
+ *      build (limitAgainstMarket, as limit_order is).
+ */
+async function ld2Placed(ctx: ActionContext, built: any, asked: Ld2Asked): Promise<Record<string, unknown>> {
+  const view = built?.order ?? {};
+  if (built?.kind !== `lithos-${asked.kind}` || view.kind !== asked.kind || !same(view.assetIn, asked.sell) || !same(view.assetOut, asked.buy)) throw new PolicyRefusal("nothing was signed: the quote is not for this request");
+  if (view.lithos?.settledYet !== true) throw new PolicyRefusal("nothing was signed: LithosDex V2 placing is not open: no Lithos block has settled a V2 batch, so the order would only wait. Use swap now; placing opens by itself after the first settlement");
+  const fee = digitsOf(view.executionFeeErgPerFill, "execution fee");
+  if (fee <= 0n) throw new PolicyRefusal("nothing was signed: the quote's execution fee cannot be read");
+  if (fee > LD2_MAX_FEE_PER_FILL) throw new PolicyRefusal(`nothing was signed: the execution fee of ${nanoText(fee)} ERG per fill is over the most this wallet pays (${nanoText(LD2_MAX_FEE_PER_FILL)} ERG)`);
+  const venues: Ld2QuotedVenue[] = Array.isArray(view.venues) ? view.venues : [];
+  const venueIds = venues.map((venue) => String(venue?.id ?? ""));
+  if (venueIds.length === 0 || venueIds.length > 32 || venueIds.some((id) => !HEX64.test(id))) throw new PolicyRefusal("nothing was signed: the quote's pools cannot be read");
+
+  const tx = built.unsigned as { inputs?: TxBox[]; outputs?: TxBox[] } | null;
+  const outputs = Array.isArray(tx?.outputs) ? tx.outputs : [];
+  const placed = outputs.map((box, index) => ({ box, index })).filter(({ box }) => ld2KindOfTree(String(box?.ergoTree ?? "")) != null);
+  if (placed.length !== 1) throw new PolicyRefusal("nothing was signed: the transaction does not place exactly one LithosDex V2 order");
+  const { box: out, index } = placed[0];
+  let txId: string;
+  try {
+    txId = nodeTxId(tx);
+  } catch {
+    throw new PolicyRefusal("nothing was signed: the transaction cannot be read");
+  }
+  const orderBoxId = boxIdOf({ ...out, transactionId: txId, index });
+  const order = orderBoxId ? decodeLd2Order({ ...out, boxId: orderBoxId } as never) : null;
+  if (!order || order.kind !== asked.kind) throw new PolicyRefusal(`nothing was signed: not a LithosDex order contract of this kind (a V2 ${asked.kind} under its pinned tree)`);
+  const height = Number(out.creationHeight);
+  if (!Number.isSafeInteger(height) || !Number.isSafeInteger(view.height) || Math.abs(height - view.height) > LD2_HEIGHT_SLACK) throw new PolicyRefusal("nothing was signed: the order is dated far from the quote's height");
+  const pk = walletPk(ctx.config);
+  const terms = (wrong: string | null) => {
+    if (wrong) throw new PolicyRefusal(`nothing was signed: ${wrong}`);
+  };
+  terms(order.ownerPk !== pk ? "another key can cancel it" : null);
+  terms(order.recipientTree !== `0008cd${pk}` ? "the payout goes to another address" : null);
+  terms(order.venues.length !== venueIds.length || order.venues.some((id, i) => id !== venueIds[i]) ? "the order names other pools than the quote" : null);
+  terms(order.lithosExecFeeErg !== fee || order.lithosExecFeeLit !== 0n ? "the order's execution fee is not the quote's" : null);
+  terms(order.maxDropBps !== LD2_DEFAULTS.maxDropBps ? `the order's price drop guard is not ${LD2_DEFAULTS.maxDropBps} bps` : null);
+  terms(order.expiryHeight !== height + asked.expiryBlocks ? `the order's expiry is not expiryBlocks ${asked.expiryBlocks} from its height` : null);
+
+  let shown: Parameters<typeof lithosV2OrderRule>[0];
+  let floor: { amountIn: bigint; minOut: bigint } | null = null;
+  const base = { owner: ctx.config.address, assetIn: asked.sell, assetOut: asked.buy, feeErg: fee, maxDropBps: LD2_DEFAULTS.maxDropBps, venues: venueIds, minerFee: ORDER_MINER_FEE };
+  const extra: Record<string, unknown> = { orderBoxId, expiryHeight: order.expiryHeight, executionFeeErgPerFill: fee.toString(), venues: venueIds };
+  if (asked.kind === "swap" && order.kind === "swap") {
+    const quoted = digitsOf(view.minOutRaw, "minimum");
+    terms(order.amountIn !== asked.amount ? "the order sells another amount" : null);
+    terms(order.minOut !== quoted ? "the order's minimum is not the quote's" : null);
+    if (asked.minOutRaw != null) terms(quoted !== asked.minOutRaw ? "the order's minimum is not the one asked for" : null);
+    // The minimum is the quote's own output less at most the slippage asked for (one raw unit of rounding).
+    else terms(quoted * 10_000n + 10_000n < digitsOf(view.expectedOutRaw, "output") * BigInt(10_000 - asked.slippageBps) ? "the minimum is further under the quote than the slippage asked for" : null);
+    const fallback = asked.publicAfterBlocks > 0 ? { fromHeight: height + asked.publicAfterBlocks, feeErg: LD2_PUBLIC_FEE } : null;
+    terms(order.fallbackHeight !== (fallback?.fromHeight ?? 0) || order.publicExecFeeErg !== (fallback?.feeErg ?? 0n) ? "the order's public fallback is not the one asked for" : null);
+    shown = { ...base, kind: "swap", amountIn: asked.amount, minOut: quoted, fills: 1, publicFallback: fallback };
+    floor = { amountIn: asked.amount, minOut: quoted };
+    Object.assign(extra, { minOutRaw: quoted.toString(), publicFallbackHeight: fallback?.fromHeight ?? null });
+  } else if (asked.kind === "twap" && order.kind === "twap") {
+    const chunks = BigInt(asked.chunks);
+    const chunkMin = digitsOf(view.chunkMinOutRaw, "chunk minimum");
+    terms(order.chunksLeft !== asked.chunks ? `the order has ${order.chunksLeft} chunks, not the ${asked.chunks} asked for` : null);
+    terms(order.chunkIn !== asked.amount / chunks ? "the order sells another amount per chunk" : null);
+    terms(order.minInterval !== asked.intervalBlocks ? `the order's interval between chunks is not the intervalBlocks ${asked.intervalBlocks} asked for` : null);
+    terms(order.nextFillHeight !== height ? "the order's first chunk does not start at its height" : null);
+    terms(order.chunkMinOut !== chunkMin ? "the order's chunk minimum is not the quote's" : null);
+    if (asked.minOutRaw != null) terms(chunkMin !== ceilDiv(asked.minOutRaw, chunks) ? "the order's chunk minimum is not the share of the minimum asked for" : null);
+    else terms(chunkMin * 10_000n + 10_000n < (digitsOf(view.expectedOutRaw, "output") / chunks) * BigInt(10_000 - asked.slippageBps) ? "the chunk minimum is further under the quote than the slippage asked for" : null);
+    shown = { ...base, kind: "twap", amountIn: order.chunkIn * chunks, minOut: chunkMin * chunks, fills: asked.chunks };
+    floor = { amountIn: order.chunkIn, minOut: chunkMin };
+    Object.assign(extra, { chunks: asked.chunks, chunkInRaw: order.chunkIn.toString(), chunkMinOutRaw: chunkMin.toString(), intervalBlocks: asked.intervalBlocks });
+  } else if (asked.kind === "limit" && order.kind === "limit") {
+    const minFill = ceilDiv(asked.amount, BigInt(asked.maxFills));
+    terms(order.left !== asked.amount || order.limitIn !== asked.amount ? "the order sells another amount" : null);
+    terms(order.limitOut !== asked.floor ? `the order's limit is not the price asked (${asked.price})` : null);
+    terms(order.minFill !== minFill ? `the order's fills are not the ${asked.maxFills} asked for` : null);
+    terms(order.minInterval !== asked.intervalBlocks ? `the order's interval between fills is not the intervalBlocks ${asked.intervalBlocks} asked for` : null);
+    terms(order.nextFillHeight !== height ? "the order's first fill does not start at its height" : null);
+    shown = { ...base, kind: "limit", amountIn: asked.amount, minOut: asked.floor, fills: Number(ceilDiv(asked.amount, minFill)) };
+    Object.assign(extra, { limitOutRaw: asked.floor.toString(), price: asked.price, maxFills: asked.maxFills, minFillRaw: minFill.toString(), intervalBlocks: asked.intervalBlocks });
+  } else {
+    throw new PolicyRefusal("nothing was signed: not a LithosDex order contract of this kind");
+  }
+  const net = flows(ctx, tx, lithosV2OrderRule(shown), "the order");
+
+  if (ctx.config.signer === "key" && floor) {
+    const market = await ld2Market(ctx, venues, asked.sell, asked.buy, floor.amountIn);
+    const cap = ctx.config.maxSlippageBps;
+    const bps = market.out > floor.minOut ? Number(((market.out - floor.minOut) * 10_000n) / market.out) : 0;
+    // Under the market by more than the owner's cap (one raw unit of rounding forgiven): a fill there loses more than the owner allows.
+    if (floor.minOut * 10_000n + 10_000n < market.out * BigInt(10_000 - cap)) {
+      throw new PolicyRefusal(`nothing was signed: the order's ${asked.kind === "twap" ? "chunk minimum" : "minimum"} ${floor.minOut} is ${bps} bps under the market the hub boxes pay now (${market.out}), over the owner's cap of ${cap} bps`);
+    }
+    extra.priceCheck = { amountInRaw: floor.amountIn.toString(), minOutRaw: floor.minOut.toString(), marketOutRaw: market.out.toString(), underMarketBps: bps, venues: market.venues };
+  }
+  const what = asked.kind === "swap" ? "protected swap" : asked.kind === "twap" ? `TWAP in ${asked.chunks} chunks` : `partial limit at ${asked.price}`;
+  return finish(ctx, { kind: LD2_ACTION[asked.kind], summary: `LithosDex V2 ${what}: sell ${asked.amount} of ${asked.sell.slice(0, 8)} for ${asked.buy.slice(0, 8)}`, unsigned: built.unsigned, net, extra });
+}
+
+/** The pair of a V2 order: two different assets, both on the owner's allowlist. */
+function ld2Pair(ctx: ActionContext, args: Args): { sell: string; buy: string } {
+  const sell = assetId(args, "sell");
+  const buy = assetId(args, "buy");
+  if (sell === buy) throw new PolicyRefusal("sell and buy must differ");
+  allowTokens(ctx, sell, buy);
+  return { sell, buy };
+}
+
+/** A V2 order's slippage: the floor under its quote, within the owner's cap. */
+function ld2Slippage(ctx: ActionContext, args: Args): number {
+  const slippageBps = wholeNumber(args, "slippageBps", 50, 0, 5_000);
+  if (slippageBps > ctx.config.maxSlippageBps) throw new PolicyRefusal(`slippage ${slippageBps} bps is over the owner's cap of ${ctx.config.maxSlippageBps} bps`);
+  return slippageBps;
+}
+
+/** The input of `unsigned` that is box `boxId`, when it stands under a V2 order tree. */
+function ld2OrderInput(unsigned: unknown, boxId: string): (TxBox & { extension?: Record<string, string> }) | null {
+  const inputs = (unsigned as { inputs?: (TxBox & { extension?: Record<string, string> })[] } | null)?.inputs;
+  const found = Array.isArray(inputs) ? inputs.filter((input) => input?.boxId === boxId) : [];
+  return found.length === 1 && ld2KindOfTree(String(found[0].ergoTree ?? "")) != null ? found[0] : null;
+}
+
+/**
+ * The cancel of a V2 order of this wallet: the order (its key in R8 this wallet's) spent by its cancel path
+ * (CTX(0) = 1) and the only box spent that is not the wallet's; everything it holds back to the wallet but
+ * the network fee and a chain's own exit fee (the ErgoDEX app's lithosV2CancelRule). The agent's own key signs
+ * the reduced form the endpoint made with it, once that is read as this very transaction (key.ts reducedOf).
+ */
+async function ld2Cancel(ctx: ActionContext, boxId: string, built: any): Promise<Record<string, unknown>> {
+  const tx = built?.unsigned as { inputs: (TxBox & { extension?: Record<string, string> })[]; outputs: TxBox[] };
+  const order = ld2OrderInput(tx, boxId);
+  const info = order ? ld2CancelInfo(order) : null;
+  if (!order || !info) throw new PolicyRefusal("nothing was signed: the box is not a LithosDex V2 order");
+  const pk = walletPk(ctx.config);
+  if (info.ownerPk !== pk) throw new PolicyRefusal("nothing was signed: the order is not this wallet's: another key cancels it");
+  if (JSON.stringify(order.extension ?? {}) !== JSON.stringify(LD2_CANCEL_EXTENSION)) throw new PolicyRefusal("nothing was signed: the order is not spent by its cancel path (context variable 0 = 1)");
+  const mine = new Set(ownTrees(ctx.config));
+  if (tx.inputs.some((input) => input !== order && !mine.has(input.ergoTree))) throw new PolicyRefusal("nothing was signed: the order is not the only box it spends that is not the wallet's");
+  if (String(built?.exitFeeRaw ?? "0") !== info.exitFee.toString()) throw new PolicyRefusal("nothing was signed: the exit fee the cancel names is not the order's own");
+  const net = flows(ctx, tx, lithosV2CancelRule(boxId, ORDER_MINER_FEE), "the cancel");
+  const extra: Record<string, unknown> = { venue: "lithos-v2", exitFeeRaw: info.exitFee.toString() };
+  let reduced: string | undefined;
+  if (ctx.config.signer === "key") {
+    try {
+      reducedOf(tx, built?.reduced, built?.reducedTxId ?? undefined, pk);
+    } catch (error) {
+      throw new PolicyRefusal(`nothing was signed: ${error instanceof Error ? error.message : "the reduced transaction cannot be read"}. The agent's key signs a LithosDex V2 cancel only in the reduced form ErgoDEX's API makes for it, and only when that is this very transaction`);
+    }
+    reduced = String(built.reduced);
+    extra.reducedTxId = nodeTxId(tx);
+  }
+  const decoded: Ld2Order | null = decodeLd2Order(order as never);
+  return finish(ctx, { kind: "cancel", summary: `cancel LithosDex V2 ${decoded?.kind ?? info.tree} order ${boxId.slice(0, 8)}`, unsigned: tx, net, reduced, extra });
+}
+
 /* ---------------- Schemas ---------------- */
 
 const P = {
@@ -565,6 +835,7 @@ export const ACTION_TOOLS: readonly ActionTool[] = [
       if (args.ergopay === true) return viaErgoPay(ctx, "build_swap", request);
       const built = await ctx.remote.call("build_swap", { ...request, ...wallet(ctx.config), minerFee: Number(SWAP_MINER_FEE) });
       const quote = built?.quote ?? {};
+      if (ctx.config.signer === "key") refuseUnreadable(ctx, built?.unsigned, quote.legs);
       if (!same(quote.assetIn, sell) || !same(quote.assetOut, buy) || !same(quote.amountInRaw, amount) || !/^\d+$/.test(String(quote.minOutRaw)) || !/^\d+$/.test(String(quote.amountOutRaw))) {
         throw new PolicyRefusal("nothing was signed: the quote is not for this request");
       }
@@ -586,8 +857,9 @@ export const ACTION_TOOLS: readonly ActionTool[] = [
       if (!result.ok) throw new PolicyRefusal(`nothing was signed: the transaction does not match the quote (${result.reason})`);
       const stranger = swapOutputsRefusal(built.unsigned, new Set(ownTrees(ctx.config)), SWAP_MINER_FEE, legs.some((leg) => leg.venueId === "machina-v1"), ctx.config.pools);
       if (stranger) throw new PolicyRefusal(`nothing was signed: ${stranger}`);
-      // Each constant-product leg against the pool box this transaction spends (wallet/checks.ts).
-      const price = own(() => checkSwapPrice({ assetIn: sell, assetOut: buy, amountInRaw: quote.amountInRaw, legs: quote.legs }, (built.unsigned as { inputs?: Box[] }).inputs as never, ctx.config.maxSlippageBps, ctx.config.uncheckedVenues));
+      // Each leg against the venue box this transaction spends and the data inputs its contract reads (wallet/checks.ts).
+      const spent = built.unsigned as { inputs?: Box[]; dataInputs?: Box[] };
+      const price = own(() => checkSwapPrice({ assetIn: sell, assetOut: buy, amountInRaw: quote.amountInRaw, legs: quote.legs }, spent.inputs as never, ctx.config.maxSlippageBps, ctx.config.uncheckedVenues, (Array.isArray(spent.dataInputs) ? spent.dataInputs : []) as never));
       return finish(ctx, { kind: "swap", summary: `swap ${amount} of ${sell.slice(0, 8)} for at least ${min} of ${buy.slice(0, 8)}`, unsigned: built.unsigned, net: result.net, extra: { amountOutRaw: String(out), minOutRaw: String(min), priceImpactBps: impact, venues: legs.map((leg) => leg.venueId), priceCheck: price.legs } });
     },
   },
@@ -631,14 +903,25 @@ export const ACTION_TOOLS: readonly ActionTool[] = [
     name: "cancel_order",
     title: "Cancel an order",
     kind: "cancel",
-    description: "Cancels one of the wallet's open orders (limit, smart order, stop, DCA plan) by the `boxId` list_orders shows. Checked here: everything the order holds comes back to this wallet, less the network fee.",
-    inputSchema: object({ boxId: { type: "string", description: "The order's current box id, from list_orders." }, ergopay: P.ergopay }, ["boxId"]),
+    description: "Cancels one of the wallet's open orders (limit, smart order, stop, DCA plan, LithosDex V2 order) by the `boxId` list_orders shows; a row of lithosV2Orders takes venue \"lithos-v2\". Checked here: everything the order holds comes back to this wallet, less the network fee (and a V2 chain's own exit fee).",
+    inputSchema: object({ boxId: { type: "string", description: "The order's current box id, from list_orders." }, venue: { type: "string", enum: ["auto", "lithos-v2"], description: "lithos-v2 for a row of list_orders.lithosV2Orders; else auto (the default)." }, ergopay: P.ergopay }, ["boxId"]),
     run: async (args, ctx) => {
       allowAction(ctx, "cancel");
       const boxId = String(args.boxId ?? "").trim().toLowerCase();
       if (!HEX64.test(boxId)) throw new PolicyRefusal("boxId must be 64 hex characters");
-      if (args.ergopay === true) return viaErgoPay(ctx, "build_cancel_order", { boxId });
-      const built = await ctx.remote.call("build_cancel_order", { boxId, ...wallet(ctx.config), minerFee: Number(ORDER_MINER_FEE) });
+      const venue = args.venue == null || args.venue === "" ? "auto" : String(args.venue);
+      if (venue !== "auto" && venue !== "lithos-v2") throw new PolicyRefusal('venue must be "auto" or "lithos-v2"');
+      if (args.ergopay === true) return viaErgoPay(ctx, "build_cancel_order", { boxId, ...(venue === "lithos-v2" ? { venue } : {}) });
+      // The agent's own key signs a V2 cancel only in the reduced form the V2 route makes on request (key.ts reducedOf).
+      const v2 = { venue: "lithos-v2", ...(ctx.config.signer === "key" ? { reduced: true } : {}) };
+      const ask = (lithosV2: boolean) => ctx.remote.call("build_cancel_order", { boxId, ...(lithosV2 ? v2 : {}), ...wallet(ctx.config), minerFee: Number(ORDER_MINER_FEE) });
+      let built = await ask(venue === "lithos-v2");
+      if (ld2OrderInput(built?.unsigned, boxId)) {
+        // Found by auto: built once more by the V2 route, for the reduced form the key signs.
+        if (venue === "auto" && ctx.config.signer === "key" && typeof built?.reduced !== "string") built = await ask(true);
+        return ld2Cancel(ctx, boxId, built);
+      }
+      if (venue === "lithos-v2") throw new PolicyRefusal("nothing was signed: the box is not a LithosDex V2 order");
       const net = flows(ctx, built.unsigned, cancelRule(boxId, ORDER_MINER_FEE), "the cancel");
       return finish(ctx, { kind: "cancel", summary: `cancel order ${boxId.slice(0, 8)}`, unsigned: built.unsigned, net });
     },
@@ -798,6 +1081,79 @@ export const ACTION_TOOLS: readonly ActionTool[] = [
         ergExtra: orderSignErg(sell),
       }), "the order");
       return finish(ctx, { kind: "smart", summary: `smart order: sell ${amount} of ${sell.slice(0, 8)} for at least ${offer.minOutRaw} of ${buy.slice(0, 8)}`, unsigned: built.unsigned, net, extra: { orderId: built.orderId ?? null, minOutRaw: String(offer.minOutRaw) } });
+    },
+  },
+  {
+    name: "lithos_order",
+    title: "LithosDex protected swap",
+    kind: "swap",
+    description: "Places a LithosDex V2 protected swap order. It fills only in a Lithos block's batch, one price per side, never under its minimum; a 0.022 ERG execution fee is locked in the order. Counts as the owner's swap action. list_orders shows it in lithosV2Orders; cancel_order with venue lithos-v2 takes it back. Checked here: the pinned order contract, this wallet's key and payout, the exact terms, and the minimum against the hub pools within the owner's slippage cap.",
+    inputSchema: object({ sell: P.asset("The asset to sell"), buy: P.asset("The asset to buy"), amount: P.raw("Amount to sell"), slippageBps: { type: "integer", description: "Floor under the expected output; default 50. The owner's cap applies." }, minOutRaw: { type: "string", description: "Optional floor in raw units of `buy`, in place of the slippage one." }, expiryBlocks: { type: "integer", minimum: 10, maximum: 262_800, description: "Blocks until it expires (720 a day); default 720." }, publicAfterBlocks: { type: "integer", minimum: 0, description: "From this many blocks on a normal block may fill it for 0.003 ERG more; default 0, Lithos blocks only." }, ergopay: P.ergopay }, ["sell", "buy", "amount"]),
+    run: async (args, ctx) => {
+      allowAction(ctx, LD2_ACTION.swap);
+      const { sell, buy } = ld2Pair(ctx, args);
+      const amount = rawAmount(args, "amount");
+      const slippageBps = ld2Slippage(ctx, args);
+      const minOutRaw = args.minOutRaw != null && args.minOutRaw !== "" ? rawAmount(args, "minOutRaw") : null;
+      const expiryBlocks = wholeNumber(args, "expiryBlocks", LD2_DEFAULTS.swapExpiryBlocks, 10, LD2_DEFAULTS.maxLimitExpiryBlocks);
+      const publicAfterBlocks = wholeNumber(args, "publicAfterBlocks", 0, 0, expiryBlocks - 1);
+      preflightErg(ctx, sell, amount);
+      const request: Args = { sell, buy, amount: amount.toString(), slippageBps, expiryBlocks, publicAfterBlocks, ...(minOutRaw != null ? { minOutRaw: minOutRaw.toString() } : {}) };
+      if (args.ergopay === true) return viaErgoPay(ctx, "build_lithos_order", request);
+      const built = await ctx.remote.call("build_lithos_order", { ...request, ...wallet(ctx.config), minerFee: Number(ORDER_MINER_FEE) });
+      return ld2Placed(ctx, built, { kind: "swap", sell, buy, amount, expiryBlocks, slippageBps, minOutRaw, publicAfterBlocks });
+    },
+  },
+  {
+    name: "lithos_twap",
+    title: "LithosDex TWAP stream",
+    kind: "dca",
+    description: "Places a LithosDex V2 TWAP stream. It sells `amount` in `chunks` equal parts (amount / chunks each, rounded down), one per Lithos block at least `intervalBlocks` apart, each with its own floor; one 0.022 ERG execution fee per chunk is locked. Counts as the owner's dca action. cancel_order with venue lithos-v2 returns what is left. Checked here like lithos_order, chunk by chunk.",
+    inputSchema: object({ sell: P.asset("The asset to sell"), buy: P.asset("The asset to buy"), amount: P.raw("Total amount to sell"), chunks: { type: "integer", minimum: 1, maximum: 720, description: "Equal parts; default 24." }, intervalBlocks: { type: "integer", minimum: 1, maximum: 10_000, description: "Least blocks between two parts; default 1." }, slippageBps: { type: "integer", description: "Each part's floor under its quote now; default 50. The owner's cap applies." }, minOutRaw: { type: "string", description: "Optional floor for the whole amount in raw units of `buy`; each part gets its share." }, expiryBlocks: { type: "integer", minimum: 10, maximum: 262_800, description: "Blocks until it expires; default max(720, chunks x max(intervalBlocks, 6) x 5)." }, ergopay: P.ergopay }, ["sell", "buy", "amount"]),
+    run: async (args, ctx) => {
+      allowAction(ctx, LD2_ACTION.twap);
+      const { sell, buy } = ld2Pair(ctx, args);
+      const amount = rawAmount(args, "amount");
+      const chunks = wholeNumber(args, "chunks", LD2_DEFAULTS.streamChunks, 1, LD2_DEFAULTS.maxStreamChunks);
+      const intervalBlocks = wholeNumber(args, "intervalBlocks", LD2_DEFAULTS.minInterval, 1, 10_000);
+      const slippageBps = ld2Slippage(ctx, args);
+      const minOutRaw = args.minOutRaw != null && args.minOutRaw !== "" ? rawAmount(args, "minOutRaw") : null;
+      // LithosDex's reference client's default, asked for by number so the order's expiry can be read as asked.
+      const fallbackExpiry = Math.min(Math.max(LD2_DEFAULTS.swapExpiryBlocks, chunks * Math.max(intervalBlocks, 6) * 5), LD2_DEFAULTS.maxLimitExpiryBlocks);
+      const expiryBlocks = wholeNumber(args, "expiryBlocks", fallbackExpiry, 10, LD2_DEFAULTS.maxLimitExpiryBlocks);
+      if (amount / BigInt(chunks) <= 0n) throw new PolicyRefusal("amount is too small: less than one raw unit per chunk");
+      preflightErg(ctx, sell, amount);
+      const request: Args = { sell, buy, amount: amount.toString(), chunks, intervalBlocks, slippageBps, expiryBlocks, ...(minOutRaw != null ? { minOutRaw: minOutRaw.toString() } : {}) };
+      if (args.ergopay === true) return viaErgoPay(ctx, "build_lithos_twap", request);
+      const built = await ctx.remote.call("build_lithos_twap", { ...request, ...wallet(ctx.config), minerFee: Number(ORDER_MINER_FEE) });
+      return ld2Placed(ctx, built, { kind: "twap", sell, buy, amount, expiryBlocks, slippageBps, minOutRaw, chunks, intervalBlocks });
+    },
+  },
+  {
+    name: "lithos_limit_order",
+    title: "LithosDex partial limit",
+    kind: "limit",
+    description: "Places a LithosDex V2 partial limit order. It rests until Lithos blocks clear it at `price` or better, in up to `maxFills` fills; one 0.022 ERG execution fee per possible fill is locked, unused ones come back. Counts as the owner's limit action. Checked here like limit_order: the exact price, amount, fills and expiry on the pinned order contract of this wallet, and not under the market.",
+    inputSchema: object({ sell: P.asset("The asset to sell"), buy: P.asset("The asset to buy"), amount: P.raw("Amount to sell"), price: { type: "string", description: "Units of `buy` for 1 unit of `sell`, human units, as text (as limit_order reads it)." }, maxFills: { type: "integer", minimum: 1, maximum: 100, description: "Most fills; 1 is all or nothing. Default 10." }, intervalBlocks: { type: "integer", minimum: 1, maximum: 10_000, description: "Least blocks between two fills; default 1." }, expiryBlocks: { type: "integer", minimum: 10, maximum: 262_800, description: "Blocks until it expires (720 a day); default 21600 (30 days)." }, ergopay: P.ergopay }, ["sell", "buy", "amount", "price"]),
+    run: async (args, ctx) => {
+      allowAction(ctx, LD2_ACTION.limit);
+      const { sell, buy } = ld2Pair(ctx, args);
+      const amount = rawAmount(args, "amount");
+      const price = String(args.price ?? "").trim();
+      const ratio = priceRatio(price, ctx.config.tokens.get(sell) as number, ctx.config.tokens.get(buy) as number);
+      if (!ratio) throw new PolicyRefusal("price must be a positive decimal with at most 12 places, as text");
+      // What the whole amount buys at least at this price, as build_lithos_limit computes it (rounded up).
+      const floor = ceilDiv(amount * ratio.num, ratio.den);
+      if (floor < 1n) throw new PolicyRefusal("amount is too small: at this price it buys less than 1 raw unit");
+      const maxFills = wholeNumber(args, "maxFills", LD2_DEFAULTS.limitFills, 1, LD2_DEFAULTS.maxLimitFills);
+      const intervalBlocks = wholeNumber(args, "intervalBlocks", LD2_DEFAULTS.minInterval, 1, 10_000);
+      const expiryBlocks = wholeNumber(args, "expiryBlocks", LD2_DEFAULTS.limitExpiryBlocks, 10, LD2_DEFAULTS.maxLimitExpiryBlocks);
+      const request: Args = { sell, buy, amount: amount.toString(), price, maxFills, intervalBlocks, expiryBlocks };
+      if (args.ergopay === true) return viaErgoPay(ctx, "build_lithos_limit", request);
+      preflightErg(ctx, sell, amount);
+      if (ctx.config.signer === "key") await limitAgainstMarket(ctx, sell, buy, amount, ratio);
+      const built = await ctx.remote.call("build_lithos_limit", { ...request, ...wallet(ctx.config), minerFee: Number(ORDER_MINER_FEE) });
+      return ld2Placed(ctx, built, { kind: "limit", sell, buy, amount, expiryBlocks, price, floor, maxFills, intervalBlocks });
     },
   },
   {

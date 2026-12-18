@@ -47,7 +47,8 @@ export const CP_T2T_POOL_ERG = 2_600_000_001n;
  * BLAKE2b-256 of the trees the funds of a new pool or position go into (the mainnet-staging
  * deployment of crux-boxes db375fb). A new deployment changes them: until this list knows the new
  * tree, a new pool or a new V3 position stops here with "nothing was signed" (existing ones are read
- * from the chain).
+ * from the chain). The agent's own key prices a V3 swap leg only on a position under CL_SHELL_TREE_HASH
+ * (wallet/checks.ts).
  */
 export const CP_POOL_TREE_HASH = {
   n2t: "497b5aeb74b8b0ce8e9edfb5e4e35453b429c8bbf2cfde4e9b033819d78690db",
@@ -448,5 +449,37 @@ export function cancelRule(orderBoxId: string, minerFee: bigint): RuleOf {
     if (marker && amountOf(marker.amount) === 1n && tx.outputs.every((box) => amountIn(box, marker.tokenId) === 0n)) back.delete(marker.tokenId);
     const paid = tx.outputs.filter((box) => box.ergoTree === MINER_FEE_TREE).reduce((sum, box) => sum + (amountOf(box.value) ?? 0n), 0n);
     return { gets: [...back].map(([assetId, amount]) => ({ assetId, amount })), minerFee: paid < minerFee ? paid : minerFee, walletOptional: true };
+  };
+}
+
+/**
+ * LithosDex V2 (shared/venues/lithos-v2-orders): a chain past its first hop pays a 0.022 ERG exit fee on
+ * cancel into an LD2_RollupFeeBox output tagged with the chain's id (LD2_ChainOrder CONST_EXIT_FEE).
+ */
+export const LITHOS_V2_CHAIN_TREE_HASH = "2cb061e51301b337d52a585fca2775408d4ac226ad7bbddda7758216d53bc17a";
+export const LITHOS_V2_ROLLUP_FEE_TREE_HASH = "98237308ac7048b937357e2a3fcb8d708d9e45fd92c9debbc9f8066eab5d7fb8";
+export const LITHOS_V2_EXIT_FEE = 22_000_000n;
+
+/**
+ * The cancel of a LithosDex V2 order (as the ErgoDEX endpoint builds it): `cancelRule`, and one cost more
+ * only for a chain past hop 0: exactly one exit fee box under LD2_RollupFeeBox, no token, 0.022 ERG, its
+ * R4 the chain's id. Any such box beside another order is paying someone else.
+ */
+export function lithosV2CancelRule(orderBoxId: string, minerFee: bigint): RuleOf {
+  const base = cancelRule(orderBoxId, minerFee);
+  return (tx, wallet) => {
+    const rule = base(tx, wallet);
+    if ("reason" in rule) return rule;
+    const fees = tx.outputs.filter((box) => treeHash(box.ergoTree) === LITHOS_V2_ROLLUP_FEE_TREE_HASH);
+    if (fees.length === 0) return rule;
+    const order = tx.inputs.find((box) => box.boxId === orderBoxId);
+    const terms = order ? collLongs(order.additionalRegisters?.R6) : null;
+    const pastHop0 = !!order && treeHash(order.ergoTree) === LITHOS_V2_CHAIN_TREE_HASH && terms != null && (terms[6] ?? 0n) > 0n;
+    const fee = fees[0];
+    if (!pastHop0 || fees.length !== 1 || (fee.assets ?? []).length > 0 || amountOf(fee.value) !== LITHOS_V2_EXIT_FEE
+      || fee.additionalRegisters?.R4 !== `0e20${orderBoxId}`) {
+      return { reason: "it pays another address" };
+    }
+    return { ...rule, gets: (rule.gets ?? []).map((flow) => (flow.assetId === ERG_ID ? { ...flow, amount: flow.amount - LITHOS_V2_EXIT_FEE } : flow)) };
   };
 }

@@ -53,7 +53,11 @@ export interface WalletPolicy {
   maxSlippageBps: number;
   maxPriceImpactBps: number;
   maxDcaCapBps: number;
-  /** A swap leg on a venue whose price one pool box cannot confirm (V3 ranges, order venues and the like): refused or allowed. */
+  /**
+   * A swap leg on a venue whose price the wallet cannot read from the boxes the transaction spends
+   * (any venue but V2, Full range, Lithos and V3 pools, the SigmaUSD bank and Machina orders, see
+   * checks.ts), or a leg that names no box: refused or allowed.
+   */
   uncheckedVenues: "refuse" | "allow";
   /**
    * Whether an action may hand back an ErgoPay link for a person to sign in their own wallet, outside

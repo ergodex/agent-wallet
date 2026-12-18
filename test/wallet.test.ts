@@ -22,12 +22,13 @@ import { callTool, listTools } from "../src/server.ts";
 import { entropyToWords, generateEntropy, PhraseError, seedOf, wordsToEntropy } from "../src/wallet/bip39.ts";
 import { assertOwnIds, checkHeaders, checkSwapPrice, CheckRefusal, constantProductOut } from "../src/wallet/checks.ts";
 import { parseExact, ScanError, type ErgoScan, type ScanBox } from "../src/wallet/ergoscan.ts";
-import { deriveKey, eip12Box, signWithKey } from "../src/wallet/key.ts";
+import { deriveKey, eip12Box, signWithKey, unreadableTree } from "../src/wallet/key.ts";
 import { createKeySigner, redactPhrases } from "../src/wallet/keysigner.ts";
 import { assertSealed, checkWalletDir, createWallet, credentialPassword, defaultPolicy, loadPassword, openWallet, policyFingerprint, readKeystore, resealPolicy, unseal, WalletError, withSecret } from "../src/wallet/store.ts";
 import { executeSweep, planSweep, prepareSweep } from "../src/wallet/sweep.ts";
 import { ENGLISH, ENGLISH_SHA256 } from "../src/wallet/words.ts";
 import { decodePool } from "../src/shared/venues/amm-v2/decode.ts";
+import { bytesToHex, intConstant, parseTree, templateHex, writeVlq } from "../src/shared/venues/sigma.ts";
 import { base58Encode, blake2b } from "../src/shared/hash.ts";
 import { addressTree, boxIdOf, ERG_ID, type TxBox } from "../src/shared/sign-check-model.ts";
 import { MINER_FEE_TREE } from "../src/shared/sign-check-ops.ts";
@@ -118,6 +119,10 @@ const HEADERS = (JSON.parse(readFileSync(fixturePath("ergoscan-headers-1939488.j
 const NOW = Number(HEADERS[0].timestamp) + 60_000;
 const FIXTURE_WALLET = `0008cd02${"5e".repeat(32)}`;
 const SIGUSD = "03faf2cb329f2e90d6d23b58d91bbb6c046aa143261cc21f52fbe2824bfcbf04";
+const LIT = "c1980d829988229516430a47a5eca376060b6ce859616db0936e78ab25cb6de7";
+const BURN = "a399dcd79a68eea82df4e9b30a11c61a96a671e767924c0cef2148fec9270df6";
+/** The V3 config box's NFT (the mainnet-staging deployment the pinned V3 shell reads). */
+const CL_CONFIG_NFT = "289c9c0e8a394769cf5b9622546e58b263d20dd2504eabdcaa01515bf149da8b";
 
 /** A fixture's build with the synthetic wallet replaced by `tree`: wallet inputs get the ids of their new content. */
 function rekey(label: string, tree: string): Fixture {
@@ -521,14 +526,238 @@ test("price: each constant-product leg is the pool box's own output, real V2 and
   assert.throws(() => checkSwapPrice(over, f.unsigned.inputs, 100, "refuse"), /more than the pool box the transaction spends pays/);
   const elsewhere = { ...quote, legs: [{ ...leg, poolId: "e".repeat(64) }] };
   assert.throws(() => checkSwapPrice(elsewhere, f.unsigned.inputs, 100, "refuse"), /does not spend pool/);
-  // A V3 leg: refused by the key wallet's default policy, passed (and marked unchecked) when the owner allows it.
+  // A V3 leg that names no position: refused by the key wallet's default policy, passed (and marked unchecked) when the owner allows it.
   const mixed = rekey("ERG to CRUX 4 ERG", FIXTURE_WALLET);
   const legs = [...legsOf(mixed), { venueId: "cl-v1", poolId: null as unknown as string, amountInRaw: "0", amountOutRaw: "0", priceImpactBps: 4 }];
   const total = legs.reduce((sum, item) => sum + BigInt(item.amountInRaw), 0n);
   const mixedQuote = { assetIn: ERG_ID, assetOut: mixed.shown.assetOut, amountInRaw: total.toString(), legs };
-  assert.throws(() => checkSwapPrice(mixedQuote, mixed.unsigned.inputs, 100, "refuse"), /on cl-v1 whose price cannot be read from one pool box/);
+  assert.throws(() => checkSwapPrice(mixedQuote, mixed.unsigned.inputs, 100, "refuse"), /the quote's cl-v1 leg names no pool or amounts to check/);
   assert.deepEqual(checkSwapPrice(mixedQuote, mixed.unsigned.inputs, 100, "allow").legs.map((row) => [row.venueId, row.checked]), [["amm-v2", true], ["cp-v1", true], ["cl-v1", false]]);
   assert.equal(constantProductOut(1000n, 1000n, 10n, 997, 1000), 9n);
+});
+
+/* ---------------- Real builds through Lithos, V3 ranges and the SigmaUSD bank ---------------- */
+
+interface VenueBuild {
+  label: string;
+  quote: { assetIn: string; assetOut: string; amountInRaw: string; amountOutRaw: string; minOutRaw: string; legs: { venueId: string; poolId: string; amountInRaw: string; amountOutRaw: string }[] };
+  inputs: TxBox[];
+  dataInputs: TxBox[];
+  successors: TxBox[];
+}
+const VENUE_BUILDS: VenueBuild[] = (JSON.parse(readFileSync(fixturePath("route-venues-2026-12-17.json"), "utf8")) as { builds: VenueBuild[] }).builds;
+/** `tree` with constant `index` replaced by `raw` (the size rewritten): the same template, one constant changed. */
+function withConstant(tree: string, index: number, raw: Uint8Array): string {
+  const parsed = parseTree(tree);
+  const constants = parsed.constants.map((constant, i) => (i === index ? raw : constant.raw));
+  const body = [...writeVlq(BigInt(constants.length)), ...constants.flatMap((constant) => [...constant]), ...parsed.proposition];
+  const size = (parsed.header & 0x08) !== 0 ? [...writeVlq(BigInt(body.length))] : [];
+  return bytesToHex(Uint8Array.from([parsed.header, ...size, ...body]));
+}
+const venueBuild = (label: string) => structuredClone(VENUE_BUILDS.find((item) => item.label === label) as VenueBuild);
+const withLeg = (b: VenueBuild, index: number, change: Record<string, string>) => ({ ...b.quote, legs: b.quote.legs.map((leg, i) => (i === index ? { ...leg, ...change } : leg)) });
+const times = (raw: string, num: bigint, den: bigint) => ((BigInt(raw) * num) / den).toString();
+
+test("price: real Lithos, V3 and bank legs of real builds are the outputs of the boxes those transactions spend", () => {
+  assert.equal(VENUE_BUILDS.length, 7);
+  for (const b of VENUE_BUILDS) {
+    // The fixture's boxes are the chain's: each hashes to its id.
+    assert.doesNotThrow(() => assertOwnIds({ inputs: b.inputs, dataInputs: b.dataInputs }), b.label);
+    const checked = checkSwapPrice(b.quote, b.inputs, 100, "refuse", b.dataInputs);
+    assert.deepEqual(checked.legs.map((row) => [row.venueId, row.checked, row.poolOutRaw]), b.quote.legs.map((leg) => [leg.venueId, true, leg.amountOutRaw]), b.label);
+  }
+  // The ERG to LIT 0.5 ERG the agent refused: the pool pays 109.975452923 LIT, and the real transaction's
+  // pool successor gives exactly that much LIT away.
+  const lit = venueBuild("ERG to LIT 0.5 ERG");
+  assert.equal(lit.quote.legs[0].venueId, "lithos-v1");
+  const before = BigInt(lit.inputs[0].assets?.[1].amount as string);
+  const after = BigInt(lit.successors[0].assets?.[1].amount as string);
+  assert.equal((before - after).toString(), "109975452923");
+  assert.equal(checkSwapPrice(lit.quote, lit.inputs, 100, "refuse").legs[0].deviationBps, 0);
+});
+
+test("price: a Lithos leg that pays more than its pool, too far under it, or on another contract is refused", () => {
+  for (const label of ["ERG to LIT 0.5 ERG", "LIT to ERG 100 LIT", "LIT to RSN 1000 LIT"]) {
+    const b = venueBuild(label);
+    const out = b.quote.legs[0].amountOutRaw;
+    assert.throws(() => checkSwapPrice(withLeg(b, 0, { amountOutRaw: (BigInt(out) + 2n).toString() }), b.inputs, 100, "refuse"), /on Lithos pool [0-9a-f]{8}\.\.\., more than the pool box the transaction spends pays/, label);
+    assert.throws(() => checkSwapPrice(withLeg(b, 0, { amountOutRaw: times(out, 97n, 100n) }), b.inputs, 100, "refuse"), /bps under it, over the owner's cap of 100 bps/, label);
+    assert.doesNotThrow(() => checkSwapPrice(withLeg(b, 0, { amountOutRaw: times(out, 97n, 100n) }), b.inputs, 500, "refuse"), label);
+    // One raw unit over is rounding.
+    assert.doesNotThrow(() => checkSwapPrice(withLeg(b, 0, { amountOutRaw: (BigInt(out) + 1n).toString() }), b.inputs, 100, "refuse"), label);
+  }
+  const b = venueBuild("ERG to LIT 0.5 ERG");
+  // The same template with another fee denominator (10000 to 1000): not the pinned contract.
+  const forged = structuredClone(b.inputs);
+  const denominator = parseTree(forged[0].ergoTree).constants.findIndex((constant) => bytesToHex(constant.raw) === "04a09c01");
+  forged[0].ergoTree = withConstant(forged[0].ergoTree, denominator, intConstant(1000));
+  assert.equal(templateHex(forged[0].ergoTree), templateHex(b.inputs[0].ergoTree));
+  assert.throws(() => checkSwapPrice(b.quote, forged, 100, "refuse"), /Lithos pool c0b21ac5\.\.\. the transaction spends is not a pool of the pinned Lithos contract/);
+  // A V2 pool named as a Lithos leg, and a Lithos pool named as a V2 leg.
+  const v2 = rekey("ERG to RSN 3 ERG", FIXTURE_WALLET);
+  const v2Pool = v2.unsigned.inputs.find((input) => input.ergoTree !== FIXTURE_WALLET) as TxBox;
+  assert.throws(() => checkSwapPrice(withLeg(b, 0, { poolId: v2Pool.assets?.[0].tokenId as string }), [v2Pool], 100, "refuse"), /is not a pool of the pinned Lithos contract/);
+  assert.throws(() => checkSwapPrice(withLeg(b, 0, { venueId: "amm-v2" }), b.inputs, 100, "refuse"), /pool c0b21ac5\.\.\. the transaction spends is not a amm-v2 pool/);
+  // A pool the transaction does not spend, a pair the pool does not trade.
+  assert.throws(() => checkSwapPrice(withLeg(b, 0, { poolId: "e".repeat(64) }), b.inputs, 100, "refuse"), /does not spend Lithos pool eeeeeeee\.\.\./);
+  assert.throws(() => checkSwapPrice({ ...b.quote, assetOut: SIGUSD }, b.inputs, 100, "refuse"), /Lithos pool c0b21ac5\.\.\. does not trade ERG for 03faf2cb\.\.\./);
+});
+
+test("price: a V3 leg is read on its position under the pinned shell, with the config box's protocol fee", () => {
+  for (const label of ["ERG to BURN 1 ERG", "ERG to BURN 50 ERG", "ERG to rsBTC 300 ERG"]) {
+    const b = venueBuild(label);
+    const at = b.quote.legs.findIndex((leg) => leg.venueId === "cl-v1");
+    const out = b.quote.legs[at].amountOutRaw;
+    assert.throws(() => checkSwapPrice(withLeg(b, at, { amountOutRaw: (BigInt(out) + 2n).toString() }), b.inputs, 100, "refuse", b.dataInputs), /on V3 position [0-9a-f]{8}\.\.\., more than the position box the transaction spends pays/, label);
+    assert.throws(() => checkSwapPrice(withLeg(b, at, { amountOutRaw: times(out, 97n, 100n) }), b.inputs, 100, "refuse", b.dataInputs), /bps under it, over the owner's cap of 100 bps/, label);
+  }
+  const b = venueBuild("ERG to BURN 1 ERG");
+  // Without the config box (the protocol fee) nothing is priced; a config box without its NFT is no config.
+  assert.throws(() => checkSwapPrice(b.quote, b.inputs, 100, "refuse"), /does not read the V3 config box/);
+  const unnamed = structuredClone(b.dataInputs);
+  unnamed[0].assets = [];
+  assert.throws(() => checkSwapPrice(b.quote, b.inputs, 100, "refuse", unnamed), /does not read the V3 config box/);
+  // The protocol fee is read from the config box, not assumed: at no fee the position pays about 10 bps more.
+  assert.equal(checkSwapPrice(b.quote, b.inputs, 5, "refuse", b.dataInputs).legs[0].deviationBps, 0);
+  const free = structuredClone(b.dataInputs);
+  free[0].additionalRegisters = { ...free[0].additionalRegisters, R5: "1106000000000000" };
+  assert.throws(() => checkSwapPrice(b.quote, b.inputs, 5, "refuse", free), /bps under it, over the owner's cap of 5 bps/);
+  // The same position under another tree (a retired shell): refused.
+  const retired = structuredClone(b.inputs);
+  retired[0].ergoTree = `${retired[0].ergoTree.slice(0, -2)}00`;
+  assert.throws(() => checkSwapPrice(b.quote, retired, 100, "refuse", b.dataInputs), /V3 position 8d0ac661\.\.\. the transaction spends is not a position of the pinned V3 range contract/);
+  assert.throws(() => checkSwapPrice({ ...b.quote, assetOut: SIGUSD }, b.inputs, 100, "refuse", b.dataInputs), /V3 position 8d0ac661\.\.\. does not trade ERG for 03faf2cb/);
+  assert.throws(() => checkSwapPrice(withLeg(b, 0, { poolId: "e".repeat(64) }), b.inputs, 100, "refuse", b.dataInputs), /does not spend V3 position eeeeeeee/);
+});
+
+test("price: a SigmaUSD bank leg is the bank box's own quote at the oracle's rate", () => {
+  const b = venueBuild("SigUSD to ERG 3000 SigUSD");
+  const out = b.quote.legs[0].amountOutRaw;
+  assert.throws(() => checkSwapPrice(withLeg(b, 0, { amountOutRaw: (BigInt(out) + 2n).toString() }), b.inputs, 100, "refuse", b.dataInputs), /on the SigmaUSD bank, more than the bank box the transaction spends pays/);
+  assert.throws(() => checkSwapPrice(withLeg(b, 0, { amountOutRaw: times(out, 97n, 100n) }), b.inputs, 100, "refuse", b.dataInputs), /bps under it, over the owner's cap of 100 bps/);
+  assert.throws(() => checkSwapPrice(b.quote, b.inputs, 100, "refuse"), /does not read the oracle box the SigmaUSD bank prices by/);
+  // Another oracle rate is another price: 6 ERG per USD instead of 6.71 pays less ERG per SigUSD than the quote.
+  const oracle = structuredClone(b.dataInputs);
+  assert.equal(oracle[0].additionalRegisters?.R4, "05b4dd838132");
+  oracle[0].additionalRegisters = { ...oracle[0].additionalRegisters, R4: "0580f085da2c" };
+  assert.throws(() => checkSwapPrice(b.quote, b.inputs, 100, "refuse", oracle), /on the SigmaUSD bank, more than the bank box the transaction spends pays/);
+  const fake = structuredClone(b.inputs);
+  fake[0].assets = fake[0].assets?.slice(0, 2);
+  assert.throws(() => checkSwapPrice(b.quote, fake, 100, "refuse", b.dataInputs), /does not spend the SigmaUSD bank/);
+  // Minting where the reserve ratio forbids it: the bank pays nothing.
+  assert.throws(() => checkSwapPrice({ assetIn: ERG_ID, assetOut: SIGUSD, amountInRaw: "1000000000", legs: [{ venueId: "sigmausd", poolId: b.quote.legs[0].poolId, amountInRaw: "1000000000", amountOutRaw: "10" }] }, b.inputs, 100, "refuse", b.dataInputs), /the SigmaUSD bank pays nothing for this amount/);
+});
+
+test("price: a Machina leg is the order box's own fixed price", () => {
+  const order = (JSON.parse(readFileSync(fixturePath("route-venues-2026-12-17.json"), "utf8")) as { machinaOrder: { box: TxBox } }).machinaOrder.box;
+  assert.doesNotThrow(() => assertOwnIds({ inputs: [order], dataInputs: [] }));
+  const FAKU = order.assets?.[0].tokenId as string;
+  // 1 ERG at 32850000 nanoERG per raw unit: 30 units (30.44, floored).
+  const buy = (out: string) => ({ assetIn: ERG_ID, assetOut: FAKU, amountInRaw: "1000000000", legs: [{ venueId: "machina-v1", poolId: order.boxId, amountInRaw: "1000000000", amountOutRaw: out }] });
+  assert.deepEqual(checkSwapPrice(buy("30"), [order], 100, "refuse").legs.map((row) => [row.venueId, row.checked, row.poolOutRaw]), [["machina-v1", true, "30"]]);
+  assert.throws(() => checkSwapPrice(buy("32"), [order], 100, "refuse"), /on Machina order 48dfa8ef\.\.\., more than the order box the transaction spends pays \(30\)/);
+  // One raw unit under is forgiven as rounding, two are 6.7 % here.
+  assert.doesNotThrow(() => checkSwapPrice(buy("29"), [order], 100, "refuse"));
+  assert.throws(() => checkSwapPrice(buy("28"), [order], 100, "refuse"), /666 bps under it, over the owner's cap of 100 bps/);
+  // Another script, an order the transaction does not spend, a side the order cannot take (it holds 0.001 ERG).
+  assert.throws(() => checkSwapPrice(buy("30"), [{ ...order, ergoTree: `${order.ergoTree.slice(0, -2)}05` }], 100, "refuse"), /Machina order 48dfa8ef\.\.\. the transaction spends is not an order of the pinned Machina contract/);
+  assert.throws(() => checkSwapPrice(buy("30"), [], 100, "refuse"), /does not spend Machina order 48dfa8ef/);
+  assert.throws(() => checkSwapPrice({ assetIn: FAKU, assetOut: ERG_ID, amountInRaw: "10", legs: [{ venueId: "machina-v1", poolId: order.boxId, amountInRaw: "10", amountOutRaw: "300000000" }] }, [order], 100, "refuse"), /Machina order 48dfa8ef\.\.\. pays nothing for this amount/);
+});
+
+test("price: a venue this wallet does not price is named, and refused unless the owner allows unchecked venues", () => {
+  const b = venueBuild("ERG to LIT 0.5 ERG");
+  const other = withLeg(b, 0, { venueId: "future-v9" });
+  assert.throws(() => checkSwapPrice(other, b.inputs, 100, "refuse"), /a leg of this route is on future-v9, a venue whose price this wallet cannot read .*owner's policy refuses unchecked venues \(try a smaller amount or another pair/);
+  assert.deepEqual(checkSwapPrice(other, b.inputs, 100, "allow").legs.map((row) => [row.venueId, row.checked]), [["future-v9", false]]);
+  // A known venue whose leg names nothing to check.
+  assert.throws(() => checkSwapPrice(withLeg(b, 0, { poolId: "" }), b.inputs, 100, "refuse"), /the quote's lithos-v1 leg names no pool or amounts to check/);
+});
+
+/** A real venue build around a throwaway wallet: one wallet box in, the venue successors, any V3 protocol fee, the payout, the miner fee. */
+function walletSwap(b: VenueBuild, tree: string): { kind: string; quote: VenueBuild["quote"]; unsigned: { inputs: TxBox[]; dataInputs: TxBox[]; outputs: TxBox[] } } {
+  const spend = BigInt(b.quote.amountInRaw);
+  const wallet: TxBox = { transactionId: "ab".repeat(32), index: 0, value: (spend + 10_000_000_000n).toString(), ergoTree: tree, creationHeight: 1_940_000, assets: [], additionalRegisters: {} };
+  wallet.boxId = boxIdOf(wallet) as string;
+  const venueIn = b.inputs.reduce((sum, box) => sum + BigInt(box.value), 0n);
+  const venueOut = b.successors.reduce((sum, box) => sum + BigInt(box.value), 0n);
+  const protocolFee = spend - (venueOut - venueIn);
+  const receiver = String(b.dataInputs.find((box) => box.assets?.[0]?.tokenId === CL_CONFIG_NFT)?.additionalRegisters?.R4 ?? "").slice(4);
+  const fees = protocolFee > 0n ? [{ value: protocolFee.toString(), ergoTree: receiver, creationHeight: 1_940_000, assets: [], additionalRegisters: {} }] : [];
+  const payout = { value: (BigInt(wallet.value) - spend - 2_000_000n).toString(), ergoTree: tree, creationHeight: 1_940_000, assets: [{ tokenId: b.quote.assetOut, amount: b.quote.amountOutRaw }], additionalRegisters: {} };
+  const miner = { value: "2000000", ergoTree: MINER_FEE_TREE, creationHeight: 1_940_000, assets: [], additionalRegisters: {} };
+  return { kind: "swap", quote: b.quote, unsigned: { inputs: [...b.inputs, wallet], dataInputs: b.dataInputs, outputs: [...b.successors, ...fees, payout, miner] } };
+}
+
+/** The words the agent's key refuses a route with when its library cannot read a contract the route spends. */
+const UNREADABLE = /nothing was signed: this route spends a Concentrated \(V3\) range \(8d0ac661\.\.\., input 0\), a contract this wallet's signing library cannot read yet \(a newer contract version\)\. What works instead: the same swap with ergopay: true, which a person approves in a phone wallet.*; or a smaller amount or another pair, which may route elsewhere/;
+/** A tree the bundled library cannot read: a valid header byte (constants segregated), no constants, then a cut-off script. */
+const BROKEN_TREE = "1000ff";
+
+test("dry run: the swap action reads real Lithos and V3 legs on their boxes, the V3 config from the data inputs", async () => {
+  const w = makeWallet("venues", { tokens: { verified: true, extra: [{ id: BURN, decimals: 0 }] } }, "dry-run");
+  for (const [label, args] of [["ERG to LIT 0.5 ERG", { sell: "ERG", buy: LIT, amount: "500000000" }], ["ERG to BURN 1 ERG", { sell: "ERG", buy: BURN, amount: "1000000000" }]] as const) {
+    const build = walletSwap(venueBuild(label), w.tree);
+    const { ctx, calls } = keyContext(w, liveAnswers(build), build.unsigned.inputs);
+    const answer = await run(ctx, "swap", args);
+    assert.equal(answer.isError, false, `${label}: ${answer.text}`);
+    assert.equal(answer.json.status, "dry-run");
+    assert.deepEqual(answer.json.priceCheck.map((row: { venueId: string; checked: boolean; deviationBps: number }) => [row.venueId, row.checked, row.deviationBps]), [[build.quote.legs[0].venueId, true, 0]]);
+    assert.equal(calls.remote.some((call) => call.name === "submit_signed_tx"), false);
+  }
+});
+
+interface SignableBuild {
+  label: string;
+  inputs: ((TxBox & { extension: Record<string, string> }) | { wallet: true; value: string; assets: { tokenId: string; amount: string | number }[] })[];
+  dataInputs: TxBox[];
+  outputs: TxBox[];
+}
+
+/** A whole real build (context extensions included) with its wallet inputs as boxes of `tree` and its wallet outputs paid to `tree`. */
+function signableSwap(label: string, tree: string) {
+  const whole = (JSON.parse(readFileSync(fixturePath("route-venues-2026-12-17.json"), "utf8")) as { signable: { builds: SignableBuild[] } }).signable.builds.find((b) => b.label === label) as SignableBuild;
+  const inputs = whole.inputs.map((input, index) => {
+    if (!("wallet" in input)) return input;
+    const box: TxBox & { extension: Record<string, string> } = { transactionId: "cd".repeat(32), index, value: input.value, ergoTree: tree, creationHeight: 1_940_000, assets: input.assets.map((a) => ({ tokenId: a.tokenId, amount: String(a.amount) })), additionalRegisters: {}, extension: {} };
+    box.boxId = boxIdOf(box) as string;
+    return box;
+  });
+  const outputs = whole.outputs.map((box) => (box.ergoTree === "WALLET" ? { ...box, ergoTree: tree } : box));
+  return { kind: "swap", quote: venueBuild(label).quote, unsigned: { inputs, dataInputs: whole.dataInputs, outputs } };
+}
+
+test("live: real Lithos and V3 routes sign and are sent; a route through a contract the key's library cannot read is refused before limits and signing", async () => {
+  const w = makeWallet("unreadable", { maxErgPerTx: "5", tokens: { verified: true, extra: [{ id: BURN, decimals: 0 }] } });
+  // The real ERG to BURN 1 ERG build with the position's tree cut short: the library throws on it (asked
+  // directly here), so the route stops right after the build, naming the venue of that box.
+  assert.ok(unreadableTree([{ ergoTree: BROKEN_TREE }]));
+  const broken = signableSwap("ERG to BURN 1 ERG", w.tree);
+  broken.unsigned.inputs[0] = { ...broken.unsigned.inputs[0], ergoTree: BROKEN_TREE };
+  broken.unsigned.inputs[0].boxId = boxIdOf(broken.unsigned.inputs[0]) as string;
+  const refused = keyContext(w, liveAnswers(broken), broken.unsigned.inputs);
+  const no = await run(refused.ctx, "swap", { sell: "ERG", buy: BURN, amount: "1000000000" });
+  assert.equal(no.isError, true);
+  assert.match(no.text, UNREADABLE);
+  assert.deepEqual(refused.calls.remote.map((call) => call.name), ["build_swap"]);
+  assert.equal(refused.ctx.ledger.spent().count, 0);
+  assert.equal(refused.ctx.history?.last(1).length ?? 0, 0);
+  assert.ok(refused.logs.some((line) => line.type === "agent_unreadable_contract" && line.index === 0 && line.venueId === "cl-v1"));
+  // ERG to LIT 0.5 ERG through Lithos pool c0b21ac5 (ErgoTree version 3, context var 0 = swap), then ERG to BURN
+  // 1 ERG through V3 position 8d0ac661 (its validator in context var 1, the config box as data input).
+  let count = 0;
+  for (const [label, args] of [["ERG to LIT 0.5 ERG", { sell: "ERG", buy: LIT, amount: "500000000" }], ["ERG to BURN 1 ERG", { sell: "ERG", buy: BURN, amount: "1000000000" }]] as const) {
+    const build = signableSwap(label, w.tree);
+    const built = Math.max(...build.unsigned.outputs.map((box) => Number(box.creationHeight)));
+    const sent = keyContext(w, { ...liveAnswers(build), get_block_headers: { headers: headersAt(built + 1) } }, build.unsigned.inputs);
+    const yes = await run(sent.ctx, "swap", args);
+    assert.equal(yes.isError, false, `${label}: ${yes.text}`);
+    assert.equal(yes.json.status, "sent", label);
+    assert.deepEqual(yes.json.priceCheck.map((row: { venueId: string; checked: boolean; deviationBps: number }) => [row.venueId, row.checked, row.deviationBps]), [[build.quote.legs[0].venueId, true, 0]], label);
+    assert.equal(Transaction.from_json(sent.calls.remote.find((call) => call.name === "submit_signed_tx")?.args.tx as string).inputs().len(), build.unsigned.inputs.length, label);
+    count += 1;
+    assert.equal(sent.ctx.ledger.spent().count, count, label);
+  }
 });
 
 test("headers: one chain, newest first, not stale", () => {
@@ -659,10 +888,13 @@ test("live refusals: foreign input, price, unchecked venue, limits, stop, a poli
   cheap.quote.legs[0].amountOutRaw = "16";
   cheap.quote.amountOutRaw = "16";
   assert.match(await attempt(cheap), /bps under it, over the owner's cap of 100 bps/);
-  // A leg on a venue whose price one box cannot show.
+  // A leg on a venue this wallet cannot price; a V3 leg whose box is no V3 position.
+  const unknown = swapBuild(f);
+  unknown.quote.legs[0].venueId = "future-v9";
+  assert.match(await attempt(unknown), /owner's policy refuses unchecked venues/);
   const v3 = swapBuild(f);
   v3.quote.legs[0].venueId = "cl-v1";
-  assert.match(await attempt(v3), /owner's policy refuses unchecked venues/);
+  assert.match(await attempt(v3), /is not a position of the pinned V3 range contract/);
   // Limits: before the build, by the amount; the count of the day.
   assert.match(await attempt(swapBuild(f), { ...SWAP, amount: "6000000000" }), /6 ERG out of the wallet before fees; the owner's limit is 5 ERG per transaction/);
   assert.match(await attempt(swapBuild(f), SWAP, (ctx) => {

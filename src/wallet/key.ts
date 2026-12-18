@@ -1,8 +1,12 @@
 /**
  * The agent's own key and its signature, with the WASM build of ergo-lib (ergo-lib-wasm-nodejs, pinned
- * at 0.28.0; the interpreter the Ergo node itself runs): EIP-3 derivation m/44'/429'/0'/0/0 from the
+ * at 0.29.0-alpha-2f840d3, an alpha build: 0.28.0 cannot read ErgoTree version 3 scripts such as the
+ * Lithos pools; the interpreter the Ergo node itself runs): EIP-3 derivation m/44'/429'/0'/0/0 from the
  * BIP39 seed, so the owner restores the same address in any EIP-3 Ergo wallet from the same words, and
- * the prover that signs an EIP-12 unsigned transaction against the boxes and the last block headers.
+ * the prover that signs an EIP-12 unsigned transaction against the boxes and the last block headers. A
+ * transaction this build cannot reduce (a LithosDex V2 order cancel: Sigma 6.0's computed register
+ * index) is signed in the reduced form the ErgoDEX endpoint makes for it, after it is read as the same
+ * transaction (reducedOf, signReducedWithKey).
  *
  * Secret bytes live in Buffers that are zeroed after use; the WASM objects are freed. WASM linear memory
  * is not wiped by free(): a process that can read this one's memory can read the key, which is why the
@@ -14,17 +18,22 @@ import {
   DerivationPath,
   ErgoBoxes,
   ErgoStateContext,
+  ErgoTree,
   ExtSecretKey,
   NetworkAddress,
   NetworkPrefix,
   Parameters,
   PreHeader,
+  ReducedTransaction,
   SecretKey,
   SecretKeys,
+  Transaction,
   UnsignedTransaction,
   Wallet,
+  verify_signature,
   verify_tx_input_proof,
 } from "ergo-lib-wasm-nodejs";
+import { unsignedJsonInNodeOrder } from "../shared/venues/extension-order.ts";
 import type { TxBox } from "../shared/sign-check-model.ts";
 
 export const EIP3_PATH = "m/44'/429'/0'/0/0";
@@ -185,8 +194,176 @@ export function signWithKey(secret: Uint8Array, request: SignRequest): { text: s
   }
 }
 
+/**
+ * The first box whose ErgoTree this WASM build cannot read (its script does not parse: a contract of a
+ * newer ErgoTree version than the build knows, for one), with the build's words; null when it reads
+ * them all. The prover would stop at such an input with nothing signed. Asked of the library itself, not
+ * of a list of venues, so a newer build that reads the contract signs it with no change here.
+ */
+export function unreadableTree(boxes: readonly { ergoTree: string }[]): { index: number; reason: string } | null {
+  for (let index = 0; index < boxes.length; index += 1) {
+    let tree: ErgoTree | null = null;
+    try {
+      tree = ErgoTree.from_base16_bytes(String(boxes[index].ergoTree));
+      // One build parses the script when the tree loads, another only when it is first read: both are asked.
+      tree.constants_len();
+    } catch (error) {
+      return { index, reason: plain(error) };
+    } finally {
+      release(tree);
+    }
+  }
+  return null;
+}
+
 /** A WASM error as one short line: no hex past 16 characters, nothing past 160. */
 function plain(error: unknown): string {
   const text = error instanceof Error ? error.message : String(error);
   return text.replace(/[0-9a-fA-F]{17,}/g, "<hex>").replace(/\s+/g, " ").slice(0, 160);
+}
+
+/* ---------------- A reduced transaction (a LithosDex V2 order cancel) ---------------- */
+
+/**
+ * The id the node gives an EIP-12 unsigned transaction: the transaction's bytes with every input's
+ * context variables in the node's own order (shared/venues/extension-order.ts: five or more per input
+ * are serialized in hash order whatever order the JSON lists them in; a V2 order input has one).
+ */
+export function nodeTxId(unsigned: unknown): string {
+  let tx: UnsignedTransaction | null = null;
+  let id: ReturnType<UnsignedTransaction["id"]> | null = null;
+  try {
+    tx = UnsignedTransaction.from_json(unsignedJsonInNodeOrder(libUnsigned(unsigned as SignRequest["unsigned"]) as { inputs: unknown[] }));
+    id = tx.id();
+    return id.to_str();
+  } catch (error) {
+    throw new Error(`the transaction cannot be read (${plain(error)})`);
+  } finally {
+    release(id, tx);
+  }
+}
+
+/** An unsigned VLQ at `at`: the value and where the next field starts. */
+function vlqAt(bytes: Uint8Array, at: number): [number, number] {
+  let value = 0;
+  for (let shift = 0; shift < 63; shift += 7) {
+    if (at >= bytes.length) throw new Error("the reduced transaction ends early");
+    const byte = bytes[at++];
+    value += (byte & 0x7f) * 2 ** shift;
+    if (byte < 0x80) return [value, at];
+  }
+  throw new Error("the reduced transaction cannot be read");
+}
+
+/** The transaction of a reduced form, by its id; throws a plain sentence when the bytes are not one. */
+function reducedTxId(bytes: Uint8Array): string {
+  let reduced: ReducedTransaction | null = null;
+  let tx: UnsignedTransaction | null = null;
+  let id: ReturnType<UnsignedTransaction["id"]> | null = null;
+  try {
+    reduced = ReducedTransaction.sigma_parse_bytes(bytes);
+    tx = reduced.unsigned_tx();
+    id = tx.id();
+    return id.to_str();
+  } catch (error) {
+    throw new Error(`the reduced transaction cannot be read (${plain(error)})`);
+  } finally {
+    release(id, tx, reduced);
+  }
+}
+
+/**
+ * The reduced form of a transaction (EIP-19: its bytes to sign, then each input's reduced proposition and
+ * cost) as the ErgoDEX endpoint returns it for a LithosDex V2 cancel (base64url; base64 reads too), checked
+ * before any key is near it: its transaction must be exactly `unsigned`, the one the checks read, by the id
+ * the node computes, and `txId` when the endpoint names one. With `pk` every input must reduce to that key alone, so
+ * the form asks the wallet for its own signature of this transaction and nothing else. Returns the bytes.
+ * This build reads a V2 order box's tree (ErgoTree v3, Sigma 6.0) but cannot evaluate it; the ErgoDEX
+ * endpoint reduces it as it does for ErgoPay, and the key signs the reduced form (signReducedWithKey).
+ */
+export function reducedOf(unsigned: unknown, text: unknown, txId?: unknown, pk?: string): Uint8Array {
+  if (typeof text !== "string" || text.length < 8 || text.length > 2_000_000 || !/^[A-Za-z0-9+/_-]+={0,2}$/.test(text)) throw new Error("no reduced transaction came with it, or it cannot be read as base64");
+  const bytes = Uint8Array.from(Buffer.from(text, "base64"));
+  const expected = nodeTxId(unsigned);
+  if (reducedTxId(bytes) !== expected) throw new Error("the reduced transaction is not the checked one: its id is another");
+  if (txId != null && txId !== expected) throw new Error("the id the API names for the reduced transaction is not the checked transaction's");
+  if (pk != null) {
+    const inputs = (unsigned as { inputs?: unknown[] } | null)?.inputs?.length ?? 0;
+    const [length, start] = vlqAt(bytes, 0);
+    let at = start + length;
+    for (let index = 0; index < inputs; index += 1) {
+      // ProveDlog: its op code 0xcd and the 33-byte key; then the input's cost.
+      if (bytes[at] !== 0xcd || Buffer.from(bytes.subarray(at + 1, at + 34)).toString("hex") !== pk) throw new Error(`the reduced transaction asks another key than this wallet's to sign input ${index}`);
+      [, at] = vlqAt(bytes, at + 34);
+    }
+    [, at] = vlqAt(bytes, at);
+    if (at !== bytes.length) throw new Error("the reduced transaction has bytes past its end");
+  }
+  return bytes;
+}
+
+/**
+ * Signs a reduced transaction with the secret scalar, after reducedOf read it against `unsigned`, then
+ * verifies every input's proof as this key's signature of the transaction's bytes (the bytes the node
+ * hashes for its id) before the transaction leaves this function: the reduced form cannot have asked the
+ * key for anything else. Returns the signed transaction as the WASM build writes it and its id.
+ */
+export function signReducedWithKey(secret: Uint8Array, request: { unsigned: unknown; reduced: Uint8Array }): { text: string; txId: string } {
+  const expected = nodeTxId(request.unsigned);
+  if (reducedTxId(request.reduced) !== expected) throw new Error("the reduced transaction is not the checked one: its id is another");
+  const copy = Uint8Array.from(secret);
+  let key: SecretKey | null = null;
+  let keys: SecretKeys | null = null;
+  let wallet: Wallet | null = null;
+  let reduced: ReducedTransaction | null = null;
+  let signed: Transaction | null = null;
+  let empty: Transaction | null = null;
+  let address: ReturnType<SecretKey["get_address"]> | null = null;
+  try {
+    try {
+      key = SecretKey.dlog_from_bytes(copy);
+      keys = new SecretKeys();
+      keys.add(key);
+      wallet = Wallet.from_secrets(keys);
+      reduced = ReducedTransaction.sigma_parse_bytes(request.reduced);
+      signed = wallet.sign_reduced_transaction(reduced);
+    } catch (error) {
+      throw new Error(`the key could not sign this transaction (${plain(error)})`);
+    }
+    const signedId = signed.id();
+    const sameId = signedId.to_str() === expected;
+    release(signedId);
+    if (!sameId) throw new Error("the signed transaction is not the checked one");
+    // The bytes every input's proof signs: the transaction with empty proofs (its id is their hash).
+    const inputs = signed.inputs();
+    const count = inputs.len();
+    empty = Transaction.from_unsigned_tx(reduced.unsigned_tx(), Array.from({ length: count }, () => new Uint8Array(0)));
+    const emptyId = empty.id();
+    const sameBytes = emptyId.to_str() === expected;
+    release(emptyId);
+    if (!sameBytes) throw new Error("the signed transaction's bytes are not the checked one's");
+    const message = empty.sigma_serialize_bytes();
+    address = key.get_address();
+    try {
+      for (let index = 0; index < count; index += 1) {
+        const input = inputs.get(index);
+        const proof = input.spending_proof();
+        let ok = false;
+        try {
+          ok = verify_signature(address, message, proof.proof());
+        } catch (error) {
+          throw new Error(`input ${index} does not verify after signing (${plain(error)})`);
+        } finally {
+          release(proof, input);
+        }
+        if (!ok) throw new Error(`input ${index} does not verify after signing`);
+      }
+    } finally {
+      release(inputs);
+    }
+    return { text: signed.to_json(), txId: expected };
+  } finally {
+    copy.fill(0);
+    release(address, empty, signed, reduced, wallet, keys, key);
+  }
 }

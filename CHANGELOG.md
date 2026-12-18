@@ -2,6 +2,61 @@
 
 Releases that change what the wallet checks before a signature say so under **Checks**.
 
+## 0.3.0 (2026-12-18)
+
+Every venue's swap legs priced on their own boxes, LithosDex V2 orders, and a new signer build.
+
+- **Signer: ergo-lib-wasm-nodejs `0.29.0-alpha-2f840d3`**, in place of `0.28.0`, pinned exactly. This
+  is an alpha build (npm tag `alpha`), chosen on purpose: `0.28.0` cannot read ErgoTree version 3
+  scripts, and the Lithos pools are such scripts, so the wallet's key could not sign any route through
+  them. The alpha reads them: the tests sign real Lithos (both pool kinds) and V3 route builds offline
+  with a throwaway key and verify every proof. It still cannot evaluate a LithosDex V2 order's script,
+  so a V2 cancel is signed in its reduced form (below). The package keeps this one dependency.
+- New tools: `lithos_order` (a LithosDex V2 protected swap), `lithos_twap` (a TWAP stream) and
+  `lithos_limit_order` (a partial limit), built by the endpoint's `build_lithos_order`,
+  `build_lithos_twap` and `build_lithos_limit`. They are the owner's existing `swap`, `dca` and `limit`
+  actions, so no sealed policy changes; the whole ERG an order locks counts against the limits.
+- `cancel_order` takes `venue: "lithos-v2"` for a V2 order; `auto` finds one too.
+- A swap leg on a Lithos pool, a V3 range, the SigmaUSD bank or a Machina order is now priced on its
+  box instead of being refused as an unchecked venue. A leg on any other venue is still refused under
+  the default policy; the refusal names the venue and suggests a smaller amount or another pair.
+- A route through a box whose script the signer cannot read is refused right after the build, before
+  the limits and any signature, with the venue named and what works instead.
+- `src/shared` gains, from the ErgoDEX application: the Lithos, V3, SigmaUSD bank and Machina readers
+  and their math, the LithosDex V2 order readers, the node's order of context variables, and the
+  LithosDex V2 order and cancel rules of `sign-check-orders.ts` and `sign-check-ops.ts`.
+  `venues/amm-v2/decode.ts` now hands a Lithos box to the Lithos reader, as its source does. One
+  function is written here instead of copied: the SigmaUSD Long register reader, which its source
+  takes from a library (see `src/shared/README.md`).
+
+**Checks**
+
+- Every swap leg is priced on the box the transaction spends, with that venue's own math, and the box
+  must stand under its pinned contract: x * y = k for V2 Legacy and Full range pools; for a Lithos pool,
+  every constant of the pinned deployment's tree but the per-pool ones, the side fee off the input,
+  then the curve on reserves net of pending fees; for a V3 range, a position under the pinned shell
+  tree, with the protocol fee of the config box the transaction reads as a data input; for the
+  SigmaUSD bank, the bank's own quote at the rate of the oracle box the transaction reads; for a
+  Machina order, the order's own fixed price. A leg further under that than the slippage cap, or one
+  that pays more than the box can, is refused.
+- A LithosDex V2 placement: exactly one output under the pinned V2 order tree of the kind asked, its
+  cancel key and payout this wallet's, the amount, minimum, chunks, price, fills, interval, expiry
+  (exactly the blocks asked from the order's height), public fallback, price drop guard (200 bps) and
+  pools exactly as asked or quoted, the execution fee the quote's and at most 0.05 ERG a fill, the
+  quote for this request with placing open, and nothing else moved but change to the wallet and one
+  network fee. With the wallet's key, a swap's minimum and a stream's chunk floor are held to the
+  market the hub pool boxes the quote names pay now (the V2 and V1 ERG/LIT hubs, or a listed ErgoDEX
+  pool, each pinned by its NFT), read by id on ErgoScan, proven by their ids, unspent, priced here,
+  within the slippage cap. A partial limit is held to the market as `limit_order` is.
+- A LithosDex V2 cancel: the order (its key this wallet's) spent by its cancel path as the only box
+  that is not the wallet's, everything it holds back to the wallet but the network fee and a chain's
+  own exit fee, and the exit fee named the order's own. With the wallet's key the reduced form the
+  endpoint returns must be the checked transaction by the id the Ergo node gives it (and by the id the
+  endpoint names), every input must reduce to this wallet's key alone, and no bytes may follow; it is
+  read again inside the signer, behind the same stop, seal and policy gates as any signature. After
+  signing, every input's proof is verified as this key's signature of the transaction's bytes, and the
+  signed outputs are compared with the checked ones.
+
 ## 0.2.0 (2026-12-17)
 
 Manage the wallet's own Concentrated (V3) positions after they are opened.

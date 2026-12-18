@@ -15,6 +15,7 @@
  * amount, ERG at most the fees. Pure: no network, no wallet.
  */
 import { addressTree, amountOf, ERG_ID, ORDER_PART_FEE_MAX, type TxBox } from "./sign-check-model.ts";
+import { blake2b } from "./hash.ts";
 import { collLongs, MINER_FEE_TREE, type RuleOf, type WalletView } from "./sign-check-ops.ts";
 import { bytesToHex, hexToBytes, readVlq } from "./sigma-tree.ts";
 
@@ -243,5 +244,118 @@ export function v3OrderRule(shown: V3OrderShown): RuleOf {
     if (!holds) return { reason: "another amount" };
 
     return { gives: [{ assetId: shown.givenId, amount: shown.givenRaw }], minerFee: shown.minerFee, ergExtra: shown.ergExtra };
+  };
+}
+
+/* ---------------- LithosDex V2 order ---------------- */
+
+/**
+ * BLAKE2b-256 of the LithosDex V2 order trees (shared/venues/lithos-v2-orders LD2_ORDER_TREE_HASH and
+ * LD2_STREAM_TREE_HASH; LithosDex's docs call them hashedPropBytes). None carries a per-order constant:
+ * every order of a kind stands under the same tree, so the hash names the contract and the registers
+ * carry the terms.
+ */
+export const LITHOS_V2_TREE_HASH = {
+  order: "8e88671913a4d625c2c3f215e6f54fb1481219792edf046637ef499280a3510b",
+  stream: "78c26837da3dbc4c4f9441d86e840ffff2c97b9c635942abbae26fd275a36b1e",
+} as const;
+
+/** The payout box value an order keeps per fill buying a token, and for its last refund (LD2Streams.PayoutBoxErg). */
+export const LITHOS_V2_PAYOUT_ERG = 1_000_000n;
+
+/** What was asked and quoted for a LithosDex V2 order (the endpoint's quote), as the call site hands it over. */
+export interface LithosV2OrderShown {
+  /** The address the build was asked for: the order's owner (R8), payout and refund (R4). */
+  owner: string;
+  kind: "swap" | "twap" | "limit";
+  assetIn: string;
+  assetOut: string;
+  /** What the order sells in all (a stream: its chunks together). */
+  amountIn: bigint;
+  /** The floor shown for the whole amount: a swap's minimum, a stream's chunks' floors together, a limit's limit. */
+  minOut: bigint;
+  /** The ERG execution fee per fill the quote named (the settlement's R4(6)). */
+  feeErg: bigint;
+  /** Fills it may take: 1 for a swap, the chunks of a stream, a limit's most fills. */
+  fills: number;
+  maxDropBps: number;
+  /** Pool NFTs the order names (R5), as the quote listed them. */
+  venues: readonly string[];
+  /** A swap's public fallback: from this height, for this ERG; null without one. */
+  publicFallback?: { fromHeight: number; feeErg: bigint } | null;
+  minerFee: bigint;
+}
+
+const hashHex = (tree: string): string | null => {
+  const bytes = hexToBytes(tree);
+  return bytes ? bytesToHex(blake2b(bytes)) : null;
+};
+
+/**
+ * The rule of a LithosDex V2 order's creation: exactly one box leaves the wallet, under the pinned
+ * LD2_Order (swap) or LD2_StreamOrder (stream, limit) tree, refunding and paying the wallet's own tree
+ * (R4), cancellable by the wallet's own key only (R8), on the pair, venues, amount, floor, fee and fills
+ * the call site names, holding exactly what the contract requires (LithosDex's own LD2Orders.fund,
+ * LD2Streams.fund, fundLimit) and no LIT fee (the ERG tier is the only one built).
+ */
+export function lithosV2OrderRule(shown: LithosV2OrderShown): RuleOf {
+  return (tx, wallet) => {
+    const ownerTree = addressTree(shown.owner);
+    if (!ownerTree || !/^0008cd0[23][0-9a-f]{64}$/.test(ownerTree)) return { reason: "the owner is not your wallet" };
+    const others = strangers(tx.outputs, wallet, shown.minerFee);
+    if ("reason" in others) return others;
+    if (others.length === 0) return { reason: "it places no order" };
+    if (others.length > 1) return { reason: "it pays another address" };
+    const order = others[0];
+    const tree = hashHex(order.ergoTree);
+    if (tree !== (shown.kind === "swap" ? LITHOS_V2_TREE_HASH.order : LITHOS_V2_TREE_HASH.stream)) return { reason: "not a LithosDex order contract" };
+    const r = order.additionalRegisters ?? {};
+    if (bytesOf(r.R4) !== ownerTree) return { reason: "the payout goes to another address" };
+    if (String(r.R8 ?? "") !== `08cd${ownerTree.slice(6)}`) return { reason: "another key can cancel it" };
+    if (r.R9 != null) return { reason: "its terms cannot be read" };
+    const pair = typeof r.R7 === "string" ? r.R7 : "";
+    const ids = (id: string) => (id === ERG_ID ? "" : id);
+    const vlq = (hex: string) => (hex.length / 2).toString(16).padStart(2, "0");
+    if (pair !== `3c0e0e${vlq(ids(shown.assetIn))}${ids(shown.assetIn)}${vlq(ids(shown.assetOut))}${ids(shown.assetOut)}`) return { reason: "another token" };
+    const venues = bytesListOf(r.R5);
+    if (!venues || venues.length !== shown.venues.length || venues.some((id, i) => id !== shown.venues[i])) return { reason: "other pools" };
+    const terms = collLongs(r.R6);
+    if (!terms) return { reason: "its terms cannot be read" };
+    const ergIn = shown.assetIn === ERG_ID;
+    const ergOut = shown.assetOut === ERG_ID;
+    const fills = BigInt(shown.fills);
+    const fee = shown.feeErg;
+    const height = order.creationHeight;
+    if (!Number.isSafeInteger(height) || (height as number) <= 0) return { reason: "its terms cannot be read" };
+    let value: bigint;
+    if (shown.kind === "swap") {
+      const fallback = shown.publicFallback ?? null;
+      const publicFee = fallback ? fallback.feeErg : 0n;
+      if (terms.length !== 8) return { reason: "its terms cannot be read" };
+      if (terms[0] !== shown.amountIn) return { reason: "another amount" };
+      if (terms[1] < shown.minOut) return { reason: "a lower minimum" };
+      if (terms[2] !== BigInt(shown.maxDropBps) || terms[3] !== fee || terms[4] !== 0n || terms[5] !== publicFee) return { reason: "other fees" };
+      if (terms[6] !== BigInt(fallback ? fallback.fromHeight : 0) || terms[7] <= BigInt(height as number)) return { reason: "another expiry" };
+      value = (ergIn ? shown.amountIn : 0n) + (fee > publicFee ? fee : publicFee) + LITHOS_V2_PAYOUT_ERG;
+    } else if (shown.kind === "twap") {
+      if (terms.length !== 9 || fills <= 0n || terms[5] !== fills || terms[0] * fills !== shown.amountIn) return { reason: "another amount" };
+      if (terms[1] * fills < shown.minOut) return { reason: "a lower minimum" };
+      if (terms[2] !== BigInt(shown.maxDropBps) || terms[3] !== fee || terms[4] !== 0n) return { reason: "other fees" };
+      if (terms[6] < BigInt(height as number) || terms[7] < 1n || terms[8] <= BigInt(height as number)) return { reason: "another expiry" };
+      value = fills * ((ergIn ? terms[0] : 0n) + fee + (ergOut ? 0n : LITHOS_V2_PAYOUT_ERG)) + LITHOS_V2_PAYOUT_ERG;
+    } else {
+      if (terms.length !== 10 || terms[0] !== shown.amountIn || terms[5] !== shown.amountIn) return { reason: "another amount" };
+      if (terms[1] < shown.minOut) return { reason: "a lower limit" };
+      if (terms[2] !== BigInt(shown.maxDropBps) || terms[3] !== fee || terms[4] !== 0n) return { reason: "other fees" };
+      const minFill = terms[9];
+      if (minFill <= 0n || (shown.amountIn + minFill - 1n) / minFill !== fills) return { reason: "other fills" };
+      if (terms[6] < BigInt(height as number) || terms[7] < 1n || terms[8] <= BigInt(height as number)) return { reason: "another expiry" };
+      value = (ergIn ? shown.amountIn : 0n) + fills * (fee + (ergOut ? 0n : LITHOS_V2_PAYOUT_ERG)) + LITHOS_V2_PAYOUT_ERG;
+    }
+    if (amountOf(order.value) !== value) return { reason: "another amount" };
+    const assets = order.assets ?? [];
+    const holds = ergIn ? assets.length === 0 : assets.length === 1 && assets[0].tokenId === shown.assetIn && amountOf(assets[0].amount) === shown.amountIn;
+    if (!holds) return { reason: "another amount" };
+    return { gives: [{ assetId: shown.assetIn, amount: shown.amountIn }], minerFee: shown.minerFee, ergExtra: value - (ergIn ? shown.amountIn : 0n) };
   };
 }

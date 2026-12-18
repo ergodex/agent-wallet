@@ -35,7 +35,7 @@ export interface AgentConfig {
   walletDir?: string;
   /** ErgoScan's API base for the key signer's independent checks and the wallet's balance. */
   ergoscanUrl?: string;
-  /** The key signer's choice for swap legs whose price ErgoScan's boxes cannot confirm. */
+  /** The key signer's choice for swap legs on a venue whose price it cannot read from the boxes the transaction spends (wallet/checks.ts). */
   uncheckedVenues: "refuse" | "allow";
   /** The key signer's sweep address, fixed at creation; null for the other signers. */
   ownerAddress: string | null;

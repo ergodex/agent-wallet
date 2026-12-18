@@ -1,11 +1,13 @@
 /**
- * A constant-product pool read from its box: a V2 pool (the two mainnet templates) or a Crux Full
- * range pool (cp-v1, an exact known tree). The wallet's price check (wallet/checks.ts) computes
- * x * y = k on what this returns; a box that is neither is null.
+ * A constant-product pool read from its box: a V2 pool (the two mainnet templates), a Crux Full range
+ * pool (cp-v1, an exact known tree) or a LithosDex pool (lithos/decode.ts). The wallet's price check
+ * (wallet/checks.ts) prices a V2 or Full range leg on what this returns; a box that is none of them is
+ * null.
  */
 import { templateHex, hexToBytes, readVlq } from "../sigma.ts";
 import { ERG_ID, FEE_DENOM, type PoolState } from "../types.ts";
 import { CFMM_TEMPLATE, N2N_TEMPLATE } from "./templates.ts";
+import { decodeLithosPool } from "../lithos/decode.ts";
 import { decodeCpPool } from "../cp-v1/decode.ts";
 import { cpTreeOf } from "../cp-v1/templates.ts";
 
@@ -50,8 +52,7 @@ export function decodePool(box: NodeBox): PoolState | null {
     return null;
   }
   const height = box.inclusionHeight ?? box.creationHeight;
-  // Any other contract is no pool this wallet can price from its box.
-  if (proposition !== CFMM_TEMPLATE && proposition !== N2N_TEMPLATE) return null;
+  if (proposition !== CFMM_TEMPLATE && proposition !== N2N_TEMPLATE) return decodeLithosPool(box);
   if (proposition === CFMM_TEMPLATE) {
     if (box.assets.length !== 3) return null;
     const feeNum = feeNumerator(box.additionalRegisters.R4 ?? "");

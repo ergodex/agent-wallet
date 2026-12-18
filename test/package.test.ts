@@ -13,6 +13,13 @@ import { DEFAULT_ENDPOINT, DEFAULT_ERGOSCAN, VERSION, walletDirOf } from "../src
 import { blake2b } from "../src/shared/hash.ts";
 import { CL_SHELL_TREE_HASH, CP_POOL_TREE_HASH } from "../src/shared/sign-check-ops.ts";
 import { cpDeployment } from "../src/shared/venues/cp-v1/templates.ts";
+import { LITHOS_V2_CHAIN_TREE_HASH, LITHOS_V2_ROLLUP_FEE_TREE_HASH } from "../src/shared/sign-check-ops.ts";
+import { LITHOS_V2_TREE_HASH } from "../src/shared/sign-check-orders.ts";
+import { LITHOS_POOL_TEMPLATE, LITHOS_POOL_TEMPLATE_HASH, LITHOS_T2T_POOL_TEMPLATE, LITHOS_T2T_POOL_TEMPLATE_HASH } from "../src/shared/venues/lithos/constants.ts";
+import { LD2_CHAIN_TREE_HASH, LD2_FULL_RANGE_GUARD_HASH, LD2_ORDER_TREE_HASH, LD2_ROLLUP_FEE_TREE_HASH, LD2_STREAM_TREE_HASH } from "../src/shared/venues/lithos-v2-orders/constants.ts";
+import { LD2_CHAIN_TREE, LD2_FULL_RANGE_GUARD_TREE, LD2_ORDER_TREE, LD2_STREAM_TREE } from "../src/shared/venues/lithos-v2-orders/trees.ts";
+import { longRegister } from "../src/shared/venues/stables/parse.ts";
+import { LD2_ROLLUP_FEE_TREE } from "./fixtures/lithos-v2-api.ts";
 import { ERG_ID, VERIFIED_TOKENS } from "../src/shared/verified-tokens.ts";
 import { createWallet, openWallet } from "../src/wallet/store.ts";
 import { CLI, CLI_FLAGS, ROOT } from "./paths.ts";
@@ -75,7 +82,7 @@ test("command: version is the package's, help names every command, an unknown co
   assert.equal(VERSION, pkg.version);
   assert.deepEqual(Object.keys(pkg.bin), ["ergodex-agent-wallet"]);
   // One dependency, pinned to an exact version: the signer.
-  assert.deepEqual(pkg.dependencies, { "ergo-lib-wasm-nodejs": "0.28.0" });
+  assert.deepEqual(pkg.dependencies, { "ergo-lib-wasm-nodejs": "0.29.0-alpha-2f840d3" });
   const home = scratch("help");
   assert.equal(cli(["version"], { HOME: home }).out.trim(), pkg.version);
   assert.equal(cli(["--version"], { HOME: home }).out.trim(), pkg.version);
@@ -157,6 +164,34 @@ test("shared: the pool trees derived here are the ones a new pool is pinned to",
   assert.equal(deployment.n2t.scriptHash, CP_POOL_TREE_HASH.n2t);
   assert.equal(deployment.t2t.scriptHash, CP_POOL_TREE_HASH.t2t);
   assert.match(CL_SHELL_TREE_HASH, /^[0-9a-f]{64}$/);
+});
+
+test("shared: the LithosDex pool templates and the V2 order trees are the pinned ones", () => {
+  const hash = (hex: string) => Buffer.from(blake2b(Buffer.from(hex, "hex"))).toString("hex");
+  assert.equal(hash(LITHOS_POOL_TEMPLATE), LITHOS_POOL_TEMPLATE_HASH);
+  assert.equal(hash(LITHOS_T2T_POOL_TEMPLATE), LITHOS_T2T_POOL_TEMPLATE_HASH);
+  // The trees a V2 order box is recognised by, and the hashes the order and cancel rules compare with.
+  assert.equal(hash(LD2_ORDER_TREE), LD2_ORDER_TREE_HASH);
+  assert.equal(hash(LD2_ORDER_TREE), LITHOS_V2_TREE_HASH.order);
+  assert.equal(hash(LD2_STREAM_TREE), LD2_STREAM_TREE_HASH);
+  assert.equal(hash(LD2_STREAM_TREE), LITHOS_V2_TREE_HASH.stream);
+  assert.equal(hash(LD2_CHAIN_TREE), LD2_CHAIN_TREE_HASH);
+  assert.equal(hash(LD2_CHAIN_TREE), LITHOS_V2_CHAIN_TREE_HASH);
+  assert.equal(hash(LD2_FULL_RANGE_GUARD_TREE), LD2_FULL_RANGE_GUARD_HASH);
+  assert.equal(hash(LD2_ROLLUP_FEE_TREE), LD2_ROLLUP_FEE_TREE_HASH);
+  assert.equal(hash(LD2_ROLLUP_FEE_TREE), LITHOS_V2_ROLLUP_FEE_TREE_HASH);
+});
+
+test("shared: a SigmaUSD register is read as exactly one Long, as the library the source uses reads it", () => {
+  const box = (R4: string) => ({ boxId: "0".repeat(64), value: "0", ergoTree: "", creationHeight: 0, assets: [], additionalRegisters: { R4 } });
+  // The oracle's real R4 (nanoERG per USD), zero, the signs, and the ends of a Long.
+  for (const [hex, value] of [["05b4dd838132", 6_711_965_530n], ["0580f085da2c", 6_000_000_000n], ["0500", 0n], ["0501", -1n], ["0502", 1n], ["05feffffffffffffffff01", (1n << 63n) - 1n], ["05ffffffffffffffffff01", -(1n << 63n)]] as const) {
+    assert.equal(longRegister(box(hex), "R4"), value, hex);
+  }
+  // A longer encoding of the same value, bytes past the end, another type, upper case, past a Long, nothing.
+  for (const hex of ["058000", "0500ff", "0400", "05B4DD838132", "0580808080808080808002", "05", ""]) {
+    assert.throws(() => longRegister(box(hex), "R4"), /R4/, hex);
+  }
 });
 
 test("shared: the verified list is ERG first, then tokens with one id each and sane decimals", () => {
