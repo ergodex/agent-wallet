@@ -106,6 +106,7 @@ prints.
 - What is my wallet's status and what are my limits?
 - Swap 0.5 ERG to SigUSD.
 - Make a DCA plan: 0.8 ERG into RSN, in 4 parts, one every hour.
+- Sell 5 ERG for SigUSD in 5 parts, an hour apart, only while ERG's daily RSI 14 is above 70.
 
 In dry run each action is built and checked, and the answer says what it would do. Nothing is
 signed.
@@ -364,7 +365,7 @@ Whoever holds the token can trade inside your limits. Treat it like a password.
 | `limit_order` | A limit order at a price or better |
 | `stop_order` | A stop, or an OCO with a take profit (needs a slippage cap of 200 bps or more) |
 | `smart_order` | A large swap filled venue by venue with a guaranteed minimum |
-| `dca_plan` | An amount sold in equal parts on a schedule |
+| `dca_plan` | An amount sold in equal parts on a schedule, or, with `conditions`, only while they hold (RSI, moving averages, price) |
 | `lithos_order` | A LithosDex V2 protected swap: filled in a Lithos block's batch, never under its minimum |
 | `lithos_twap` | A LithosDex V2 TWAP stream: an amount sold in equal chunks over Lithos blocks, each with its own floor |
 | `lithos_limit_order` | A LithosDex V2 partial limit: rests until Lithos blocks fill it at the price or better |

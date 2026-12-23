@@ -4,7 +4,8 @@ The checks in this folder were not written for this package: they are the same c
 application runs before a person signs a transaction, and the same pool, position, bank and order
 decoders the ErgoDEX router uses. They were brought here from the private ErgoDEX repository (commit
 `6ce5fa0c`, 2026-12-16; the V3 additions of 0.2.0 from commit `857ecaad`, 2026-12-17; the venue price
-checks and LithosDex V2 orders of 0.3.0 from commit `a54b2f0f`, 2026-12-18) so that the wallet reads a
+checks and LithosDex V2 orders of 0.3.0 from commit `a54b2f0f`, 2026-12-18; the DCA conditions of 0.4.0
+from commit `dcc3f787`, 2026-12-23) so that the wallet reads a
 transaction the way the application does.
 
 What "the same" means here: the logic of every function kept is unchanged, line for line. Three kinds
@@ -27,6 +28,7 @@ of edits were made, and nothing else:
 | `position-math.ts` | `apps/web/app/liquidity/position-math.ts` | Add and remove arithmetic of a V3 position |
 | `pool-floor.ts` | `apps/web/app/liquidity/fee-ladder-model.ts` | One constant: the ERG a Full range pool keeps |
 | `dca.ts` | `apps/api/src/dca3.ts` | Two constants and `graceBlocks` |
+| `dca-conditions.ts` | `apps/api/src/conditions.ts`, `dca3-conditions.ts`, `indicators.ts` | The grammar of a plan's conditions, its tool schema and `condLongs`, the register it is written to; the reading of candles is left out |
 | `verified-tokens.ts` | `apps/web/app/verified-tokens.ts` | The token ids, tickers and decimals of the verified list |
 | `venues/sigma.ts` | `packages/venues/src/sigma.ts` | Reading an ErgoTree's template |
 | `venues/types.ts` | `packages/venues/src/types.ts` | The pool state of a constant-product pool |

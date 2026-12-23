@@ -2,6 +2,26 @@
 
 Releases that change what the wallet checks before a signature say so under **Checks**.
 
+## 0.4.0 (2026-12-23)
+
+DCA plans by conditions.
+
+- `dca_plan` takes `conditions` (up to 6, all of which must hold: price, RSI, SMA or EMA on 15 minute to
+  weekly candles, against a number or each other), `priceOf` (whose price they read) and `waitBlocks`
+  (how long the plan may wait, up to a year). The ErgoDEX executor judges them before each part, so this
+  wallet need not stay online. The contract itself holds the price cap, the end date and the refund, not
+  the conditions.
+- Such a plan can wait for a year with its whole amount locked and may trade nothing. The tool asks the
+  agent to read `get_dca_quote` first and to tell the owner what its `tellTheOwner` says, and the answer
+  carries the same lines.
+
+**Checks**
+
+- The order's register of conditions is written here from what was asked, and the order is signed only
+  when it carries exactly that: another level, side, indicator, period or pace is refused, and so is a
+  plan by time returned for a request with conditions.
+- The expiry must be the wait that was asked for.
+
 ## 0.3.0 (2026-12-18)
 
 Every venue's swap legs priced on their own boxes, LithosDex V2 orders, and a new signer build.

@@ -34,6 +34,7 @@ import { LIMIT_EXECUTORS, limitExpiryBlocks, lithosV2OrderRule, OUR_EXECUTORS, p
 import { decodeLd2Order, LD2_CANCEL_EXTENSION, ld2CancelInfo, ld2KindOfTree, type Ld2Order } from "./shared/venues/lithos-v2-orders/orders.ts";
 import { LD2_DEFAULTS } from "./shared/venues/lithos-v2-orders/constants.ts";
 import { DCA3_FLOOR_INTERVAL_BLOCKS, graceBlocks } from "./shared/dca.ts";
+import { condLongs, ConditionError, CONDITIONS_SCHEMA, conditionShort, conditionsJson, planConditions as planGrammar, PRICE_OF_SCHEMA, WAIT_BLOCKS_SCHEMA, waitBlocksOf } from "./shared/dca-conditions.ts";
 import { CP_RENT_FLOOR_NANO } from "./shared/pool-floor.ts";
 import { nanoText, policyApproved, policyHash, publicConfig, stopRefusal, type ActionKind, type AgentConfig } from "./config.ts";
 import type { History, Ledger } from "./ledger.ts";
@@ -726,6 +727,22 @@ const object = (properties: Record<string, unknown>, required: string[] = []) =>
 
 /* ---------------- The actions ---------------- */
 
+/** The conditions of a DCA plan as asked, or null for a plan by time. */
+function planConditions(args: Args, intervalBlocks: number, parts: number) {
+  if (args.conditions == null) {
+    if (args.priceOf != null || args.waitBlocks != null) throw new PolicyRefusal("priceOf and waitBlocks go with conditions");
+    return null;
+  }
+  const base = args.priceOf == null || args.priceOf === "" ? "bought" : args.priceOf;
+  if (base !== "bought" && base !== "sold") throw new PolicyRefusal('priceOf must be "bought" or "sold"');
+  try {
+    return { conditions: planGrammar(args.conditions), base: base as "bought" | "sold", waitBlocks: waitBlocksOf(args.waitBlocks, intervalBlocks, parts) };
+  } catch (error) {
+    if (error instanceof ConditionError) throw new PolicyRefusal(error.message);
+    throw new PolicyRefusal("waitBlocks must be at least parts x intervalBlocks and at most 262800 (a year)");
+  }
+}
+
 export const ACTION_TOOLS: readonly ActionTool[] = [
   {
     name: "agent_status",
@@ -930,8 +947,8 @@ export const ACTION_TOOLS: readonly ActionTool[] = [
     name: "dca_plan",
     title: "DCA plan",
     kind: "dca",
-    description: "Starts a DCA plan: `amount` sold in `parts` equal parts, one every `intervalBlocks` blocks (a block is about 2 minutes; the endpoint names its minimum between parts, an hour unless it says less), each through Smart Route by ErgoDEX's executor, one payout at the end. One signature locks the whole amount and the executor fees in the order; cancel_order returns what is left. Hourly for a week: parts 168, intervalBlocks 30. The whole amount counts against the per-transaction limit.",
-    inputSchema: object({ sell: P.asset("The asset to sell"), buy: P.asset("The asset to accumulate"), amount: P.raw("Total amount to sell over the plan"), parts: { type: "integer", minimum: 2, maximum: 1000 }, intervalBlocks: { type: "integer", minimum: DCA_MIN_INTERVAL_BLOCKS }, capBps: { type: "integer", enum: [1000, 2500, 5000], description: "Price cap; default 2500. The owner's cap applies." }, ergopay: P.ergopay }, ["sell", "buy", "amount", "parts", "intervalBlocks"]),
+    description: "Starts a DCA plan: `amount` sold in `parts` equal parts, one every `intervalBlocks` blocks (a block is about 2 minutes; the endpoint names its minimum between parts, an hour unless it says less), each through Smart Route by ErgoDEX's executor, one payout at the end. One signature locks the whole amount and the executor fees in the order; cancel_order returns what is left. Hourly for a week: parts 168, intervalBlocks 30. With `conditions` a part runs only while all of them hold (RSI, moving averages, price), judged by ErgoDEX's executor, so this wallet need not stay online; the contract itself keeps the price cap, the expiry and the refund, not the conditions. This tool signs at once: before a plan with conditions read get_dca_quote with the same terms and tell the owner, in their language, what its `tellTheOwner` says (it can wait up to a year with the whole amount locked and may trade nothing), and go on only after their yes. The whole amount counts against the per-transaction limit.",
+    inputSchema: object({ sell: P.asset("The asset to sell"), buy: P.asset("The asset to accumulate"), amount: P.raw("Total amount to sell over the plan"), parts: { type: "integer", minimum: 2, maximum: 1000 }, intervalBlocks: { type: "integer", minimum: DCA_MIN_INTERVAL_BLOCKS }, capBps: { type: "integer", enum: [1000, 2500, 5000], description: "Price cap; default 2500. The owner's cap applies." }, conditions: CONDITIONS_SCHEMA, priceOf: PRICE_OF_SCHEMA, waitBlocks: WAIT_BLOCKS_SCHEMA, ergopay: P.ergopay }, ["sell", "buy", "amount", "parts", "intervalBlocks"]),
     run: async (args, ctx) => {
       allowAction(ctx, "dca");
       const sell = assetId(args, "sell");
@@ -943,7 +960,8 @@ export const ACTION_TOOLS: readonly ActionTool[] = [
       const capBps = wholeNumber(args, "capBps", 2_500, 1_000, 5_000);
       if (capBps > ctx.config.maxDcaCapBps) throw new PolicyRefusal(`price cap ${capBps} bps is over the owner's cap of ${ctx.config.maxDcaCapBps} bps`);
       preflightErg(ctx, sell, amount);
-      const request: Args = { sell, buy, amount: amount.toString(), parts, intervalBlocks, capBps };
+      const cond = planConditions(args, intervalBlocks, parts);
+      const request: Args = { sell, buy, amount: amount.toString(), parts, intervalBlocks, capBps, ...(cond ? { conditions: conditionsJson(cond.conditions), priceOf: cond.base, waitBlocks: cond.waitBlocks } : {}) };
       if (args.ergopay === true) return viaErgoPay(ctx, "build_dca_plan", request);
       const built = await ctx.remote.call("build_dca_plan", { ...request, ...wallet(ctx.config), minerFee: Number(ORDER_MINER_FEE) });
       const quote = built?.quote ?? {};
@@ -957,7 +975,7 @@ export const ACTION_TOOLS: readonly ActionTool[] = [
         throw new PolicyRefusal("nothing was signed: the plan's price cap is looser than asked");
       }
       // The order ends with its last period, and for parts under an hour apart a few blocks later (dca3.ts graceBlocks).
-      const expiryBlocks = parts * intervalBlocks + graceBlocks(intervalBlocks);
+      const expiryBlocks = cond ? cond.waitBlocks : parts * intervalBlocks + graceBlocks(intervalBlocks);
       const net = flows(ctx, built.unsigned, v3OrderRule({
         owner: ctx.config.address,
         givenId: sell,
@@ -967,11 +985,12 @@ export const ACTION_TOOLS: readonly ActionTool[] = [
         priceRule: { underBps: 200 },
         expiryBlocks,
         executors: OUR_EXECUTORS,
-        schedule: { intervalBlocks, parts },
+        // The register is written here from what was asked and must be the one in the order.
+        ...(cond ? { conditional: { parts, longs: (start: number) => condLongs({ start, interval: intervalBlocks, parts, total: amount, base: cond.base, conditions: cond.conditions }) } } : { schedule: { intervalBlocks, parts } }),
         minerFee: ORDER_MINER_FEE,
         ergExtra: orderSignErg(sell, parts),
       }), "the plan");
-      return finish(ctx, { kind: "dca", summary: `DCA: ${amount} of ${sell.slice(0, 8)} into ${buy.slice(0, 8)}, ${parts} parts every ${intervalBlocks} blocks`, unsigned: built.unsigned, net, extra: { orderId: built.orderId ?? null, partRaw: String(part), executorFeeRaw: quote.feeRaw ?? null, planDays: Number(((parts * intervalBlocks) / 720).toFixed(2)) } });
+      return finish(ctx, { kind: "dca", summary: `DCA: ${amount} of ${sell.slice(0, 8)} into ${buy.slice(0, 8)}, ${parts} parts every ${intervalBlocks} blocks${cond ? `, only while ${cond.conditions.map(conditionShort).join(" and ")}` : ""}`, unsigned: built.unsigned, net, extra: { orderId: built.orderId ?? null, partRaw: String(part), executorFeeRaw: quote.feeRaw ?? null, planDays: Number((expiryBlocks / 720).toFixed(2)), ...(Array.isArray(quote.tellTheOwner) ? { tellTheOwner: quote.tellTheOwner.filter((line: unknown) => typeof line === "string").slice(0, 16) } : {}) } });
     },
   },
   {

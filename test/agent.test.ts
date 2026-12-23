@@ -1187,3 +1187,41 @@ test("paths: an error that names a file of this machine reaches the model withou
   const rpc = (await handleMessage({ ...ctx, remote: { tools: async () => { throw new Error(`ENOENT: no such file or directory, open '${ctx.config.stateDir}/x.json'`); }, call: ctx.remote.call } }, { jsonrpc: "2.0", id: 7, method: "tools/list" })) as { error: { message: string } };
   assert.equal(rpc.error.message.includes(ctx.config.stateDir), false, rpc.error.message);
 });
+
+test("dca_plan with conditions: signed only when the order carries exactly the conditions asked for", async () => {
+  const zz = (n: bigint) => n << 1n;
+  const vlq = (n: bigint): string => (n < 128n ? n.toString(16).padStart(2, "0") : (Number(n & 127n) | 128).toString(16).padStart(2, "0") + vlq(n >> 7n));
+  const hex = (longs: bigint[]) => `11${vlq(BigInt(longs.length))}${longs.map((v) => vlq(zz(v))).join("")}`;
+  const conditions = [
+    { indicator: "rsi", timeframe: "1D", period: 14, op: "<", value: 25 },
+    { indicator: "price", timeframe: "1W", op: ">", than: { indicator: "sma", timeframe: "1W", period: 100 } },
+  ];
+  const attempt = async (change: (longs: bigint[]) => void, more: Record<string, unknown> = {}) => {
+    const f = fixture("DCA: 10 ERG to SigUSD x 5");
+    const box = f.unsigned.outputs[0];
+    const [num, den, expiry] = collLongs(box.additionalRegisters?.R4) as bigint[];
+    const old = collLongs(box.additionalRegisters?.R9) as bigint[];
+    const [interval, parts] = [Number(old[2]), Number(old[3])];
+    const longs = [3n, BigInt(box.creationHeight as number), old[2], old[3], 10_000_000_000n, 0n, 2n, 0n, 1n, 3n, 14n, 0n, 25n, 0n, 1n, 0n, 4n, 0n, 3n, 4n, 100n];
+    change(longs);
+    (box.additionalRegisters as Record<string, string>).R9 = hex(longs);
+    const built = { quote: { assetIn: ERG_ID, assetOut: SIGUSD, amountInRaw: "10000000000", parts, intervalBlocks: interval, priceNum: num.toString(), priceDenom: den.toString(), partOutRaw: ((num * 12_500n) / 10_000n).toString(), feeRaw: "12500000" }, unsigned: f.unsigned, orderId: f.unsigned.inputs[0].boxId };
+    const made = context({ ERGODEX_AGENT_MAX_ERG_PER_TX: "20", ERGODEX_AGENT_MAX_ERG_PER_DAY: "20" }, { build_dca_plan: built });
+    const waitBlocks = Number(expiry) - (box.creationHeight as number);
+    return { made, answer: await run(made.ctx, "dca_plan", { sell: "ERG", buy: SIGUSD, amount: "10000000000", parts, intervalBlocks: interval, conditions, waitBlocks, ...more }) };
+  };
+  const ok = await attempt(() => {});
+  assert.equal(ok.answer.isError, false, ok.answer.text);
+  assert.deepEqual((ok.made.calls.remote[0].args as any).conditions, conditions);
+  assert.equal((ok.made.calls.remote[0].args as any).priceOf, "bought");
+  // Another level, another side, another average, a plan by time under the same words: none is signed.
+  for (const change of [(l: bigint[]) => { l[12] = 90n; }, (l: bigint[]) => { l[7] = 1n; }, (l: bigint[]) => { l[20] = 10n; }, (l: bigint[]) => { l[5] = 1n; }, (l: bigint[]) => { l.splice(0, l.length, 1n, l[1], l[2], l[3], l[4]); }]) {
+    assert.match((await attempt(change)).answer.text, /nothing was signed.*other conditions|other conditions/s);
+  }
+  assert.match((await attempt(() => {}, { waitBlocks: 262_800 })).answer.text, /another expiry/);
+  // What is not the grammar never reaches the remote.
+  const odd = await attempt(() => {}, { conditions: [{ indicator: "macd", timeframe: "1D", op: ">", value: 1 }] });
+  assert.equal(odd.answer.isError, true);
+  assert.equal(odd.made.calls.remote.length, 0);
+  assert.match((await attempt(() => {}, { conditions: undefined })).answer.text, /go with conditions/);
+});

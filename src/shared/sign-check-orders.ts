@@ -9,7 +9,7 @@
  *    template with the wallet's own tree (refund) and key (owner), its registers what was asked:
  *    R4 the price and the expiry, R5 the executor fee (at most the builder's ceiling), R6 what it
  *    sells and buys (the fee in ERG), R7 payout to the wallet, R8 only executors named here, R9 none,
- *    or the DCA schedule or the stop as asked; its first token is its own (one unit, the first
+ *    or the DCA schedule, its conditions or the stop as asked; its first token is its own (one unit, the first
  *    input's id) and it holds the amount sold.
  * The wallet's net change is then read as before (sign-check-ops.ts checkFlows): it gives at most the
  * amount, ERG at most the fees. Pure: no network, no wallet.
@@ -171,6 +171,8 @@ export interface V3OrderShown {
   executors: readonly string[];
   /** A DCA plan: its R9 schedule. */
   schedule?: { intervalBlocks: number; parts: number };
+  /** A conditional DCA plan: its R9 for the order's creation height (dca-conditions.ts condLongs), and its parts. */
+  conditional?: { parts: number; longs(height: number): bigint[] | null };
   /** A stop or an OCO: its R9 trigger. */
   protect?: { stop: Ratio; tp: Ratio | null; confirmBlocks: number };
   minerFee: bigint;
@@ -207,7 +209,7 @@ export function v3OrderRule(shown: V3OrderShown): RuleOf {
     if (expiry - BigInt(height as number) !== BigInt(shown.expiryBlocks)) return { reason: "another expiry" };
 
     const fee = longOf(r.R5);
-    const parts = BigInt(Math.max(1, shown.schedule?.parts ?? 1));
+    const parts = BigInt(Math.max(1, shown.schedule?.parts ?? shown.conditional?.parts ?? 1));
     if (fee == null || fee < 0n || fee > ORDER_PART_FEE_MAX * parts) return { reason: "executor fee over the limit" };
 
     const ids = bytesListOf(r.R6);
@@ -224,6 +226,9 @@ export function v3OrderRule(shown: V3OrderShown): RuleOf {
     if (shown.schedule) {
       const want = [1n, BigInt(height as number), BigInt(shown.schedule.intervalBlocks), BigInt(shown.schedule.parts), shown.givenRaw];
       if (!plan || plan.length !== 5 || plan.some((value, i) => value !== want[i])) return { reason: "another schedule" };
+    } else if (shown.conditional) {
+      const want = shown.conditional.longs(height as number);
+      if (!want || !plan || plan.length !== want.length || plan.some((value, i) => value !== want[i])) return { reason: "other conditions" };
     } else if (shown.protect) {
       const p = shown.protect;
       if (!plan || plan.length !== 6 || plan[0] !== 2n || plan[2] <= 0n || compare({ num: plan[1], den: plan[2] }, p.stop) !== 0 || plan[5] !== BigInt(p.confirmBlocks)) {
