@@ -563,6 +563,28 @@ test("cancel_order: the order comes back whole to the wallet; a cancel that pays
   assert.match((await run(made.ctx, "cancel_order", { boxId: "a".repeat(64) })).text, /it does not spend the order/);
 });
 
+test("cancel_order: one order comes back, not another beside it; the old limit's own fee box comes with it", async () => {
+  const f = ops("cancel-v3");
+  const boxId = f.args.orderBoxId as string;
+  const order = f.unsigned.inputs.find((box) => box.boxId === boxId) as TxBox;
+  // Another box of someone's contract whose content goes back to the wallet: nothing is lost, and nobody asked for it.
+  const beside = (r4?: string, orderR4?: string) => {
+    const tx = structuredClone(f.unsigned);
+    const boxed = (box: TxBox): TxBox => ({ ...box, boxId: boxIdOf(box) ?? "" });
+    const named = orderR4 ? boxed({ ...order, additionalRegisters: { ...order.additionalRegisters, R4: orderR4 } }) : order;
+    tx.inputs = [...tx.inputs.map((box) => (box.boxId === boxId ? { ...box, ...named } : box)), boxed({ ...order, assets: [], value: "3000000000", index: 7, additionalRegisters: r4 ? { R4: r4 } : {} })];
+    tx.outputs.push({ ...(tx.outputs.find((box) => box.ergoTree === WALLET_TREE) as TxBox), value: "3000000000", assets: [] });
+    return run(context({}, { build_cancel_order: { unsigned: tx } }).ctx, "cancel_order", { boxId: named.boxId });
+  };
+  assert.match((await beside()).text, /nothing was signed: it spends box [0-9a-f]{8}\.\.\. beside the order: a cancel takes back one order/);
+  // The same price in R4 (a list of numbers) does not make two orders one.
+  assert.match((await beside(String(order.additionalRegisters?.R4))).text, /beside the order/);
+  const key = `0e20${"5c".repeat(32)}`;
+  assert.match((await beside(`0e20${"5d".repeat(32)}`, key)).text, /beside the order/);
+  const old = await beside(key, key);
+  assert.equal(old.isError, false, old.text);
+});
+
 test("pool_create: the pool NFT is minted first; a second step that is another pool is stopped", async () => {
   const mint = ops("cp-mint");
   const create = ops("cp-create-n2t");
@@ -649,6 +671,11 @@ test("v3_position: the position is the plan, and the plan is the amount that was
   const elsewhere = context({}, answers);
   assert.match((await run(elsewhere.ctx, "v3_position", { ...args, priceLower: "1000", priceUpper: "2000" })).text, /the planned position works from 900 to 1200, not from 1000 to 2000/);
   assert.equal(elsewhere.calls.remote.some((call) => call.name === "build_v3_position"), false);
+  // 1 ERG and SigUSD at 0.2, from half to double: 20 raw units of it, and rounding moves the lower price by 2 %.
+  const small = { tokenX: ERG_ID, tokenY: SIGUSD, x: "1000000000", y: "20", vx: "2414213563", vy: "49", feePpm: 3000, priceCurrent: "0.2" };
+  const few = (vy: string) => run(context({}, { ...answers, get_v3_position_quote: { ...small, vy } }).ctx, "v3_position", { tokenX: "ERG", tokenY: SIGUSD, priceLower: "0.1", priceUpper: "0.4", amountX: "1000000000", feePpm: 3000 });
+  assert.match((await few("49")).text, /does not match the position/, "the range passes, this build is another position");
+  assert.match((await few("4")).text, /the planned position works from/);
 });
 
 /* ---------------- a V3 position after it is opened: real builds of 2026-11-11 ---------------- */
@@ -1135,6 +1162,23 @@ test("stop_order: the room under the stop is the owner's slippage cap, never mor
   // ...and a quote made with another room than the one asked for (this build's 500) is not signed.
   assert.equal(mismatch.isError, true);
   assert.match(mismatch.text, /nothing was signed: the stop's quote is not for this request/);
+});
+
+test("stop_order: a stop that would wait for more than a few confirmed blocks never fires, and is not signed", async () => {
+  for (const confirmBlocks of [0, 11, 100_000]) {
+    const answer = stopAnswer(fixture("Stop: sell 400 CRUX"), CRUX_STOP);
+    answer.quote.confirmBlocks = confirmBlocks;
+    const refused = await run(context({ ERGODEX_AGENT_MAX_SLIPPAGE_BPS: "500" }, { ...CRUX_WORTH, build_stop_order: answer }).ctx, "stop_order", CRUX_ARGS);
+    assert.match(refused.text, new RegExp(`the stop would wait for ${confirmBlocks} confirmed blocks, not 1 to 10`));
+  }
+});
+
+test("smart_order: the guarantee stays within the slippage asked for and the order within a day", async () => {
+  const offer = { minOutRaw: "99500", amountOutRaw: "100000", expiryBlocks: 30 };
+  const answer = async (more: Partial<typeof offer>) => (await run(context({}, { build_smart_order: { offer: { ...offer, ...more }, order: { sell: ERG_ID, buy: SIGUSD, amountRaw: "1000000000" }, unsigned: { inputs: [], outputs: [] } } }).ctx, "smart_order", { sell: "ERG", buy: SIGUSD, amount: "1000000000", slippageBps: 50 })).text;
+  assert.match(await answer({ minOutRaw: "99498" }), /the guaranteed minimum is further under the offer than the slippage asked for/);
+  assert.match(await answer({ expiryBlocks: 721 }), /the order would stand for 721 blocks, over 720/);
+  assert.doesNotMatch(await answer({}), /guaranteed minimum|would stand/);
 });
 
 test("stop_order: the stop is the price asked, the floor is the stop less the slippage, and both are on the right side of the quote's market", async () => {

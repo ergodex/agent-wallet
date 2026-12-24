@@ -332,6 +332,24 @@ export function foreignInputRefusal(unsigned: unknown, ownTrees: readonly string
 }
 
 /**
+ * The same for a cancel: beside the wallet's own boxes it spends the order named, once, and at most the fee
+ * box of a limit order under the old contracts, which carries the order's key in the same register (R4, a
+ * byte collection). Another order of the wallet would come back to it whole, and still nobody asked for that.
+ */
+export function cancelInputRefusal(unsigned: unknown, ownTrees: readonly string[], orderBoxId: string): string | null {
+  const inputs = (unsigned as TxLike | null)?.inputs;
+  if (!Array.isArray(inputs) || inputs.length === 0) return "it cannot be read";
+  const own = new Set(ownTrees);
+  const others = inputs.filter((box) => !own.has(box.ergoTree));
+  const order = others.find((box) => box.boxId === orderBoxId);
+  if (!order) return "it does not spend the order";
+  const key = String(order.additionalRegisters?.R4 ?? "").toLowerCase();
+  const extra = others.filter((box) => box !== order);
+  const feeBox = extra.length === 1 && key.startsWith("0e") && String(extra[0].additionalRegisters?.R4 ?? "").toLowerCase() === key;
+  return extra.length === 0 || feeBox ? null : `it spends box ${short(String((extra[0].boxId ?? "")))} beside the order: a cancel takes back one order`;
+}
+
+/**
  * The signing context's headers, newest first: 1 to 10 of one chain (each header its successor's
  * parent, heights one apart) whose newest block is at most `maxMinutes` old.
  */

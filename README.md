@@ -137,7 +137,8 @@ you do this with an app that has a shell on your machine.
    fees, gets at least the quoted minimum, and loses no other token. A swap's outputs may go only to
    the wallet, the network fee, the pools of the route and the receiver named by the protocol's own
    config box. Beside the wallet's own boxes it spends exactly the boxes the action names: a
-   transaction that also spends one of your open orders, or any other box, is refused.
+   transaction that also spends one of your open orders, or any other box, is refused. A cancel spends
+   the one order you named, and with a limit order of the old contracts its own fee box.
 5. **An order is the pinned contract.** A limit order, stop, smart order or DCA plan must stand
    under the known order contract with this wallet as owner and payout, the exact price, amount and
    expiry asked for, and only the known executors. A stop is read further: its stop price and take

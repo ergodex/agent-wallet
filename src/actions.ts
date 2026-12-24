@@ -45,7 +45,7 @@ import { nanoText, policyApproved, policyHash, publicConfig, stopRefusal, type A
 import type { History, Ledger } from "./ledger.ts";
 import { CODE_LENGTH, createOffer, LINK, type EventBody, type EventRow, type SignedTx } from "./link.ts";
 import { RemoteRefusal, type Remote } from "./remote.ts";
-import { assertOwnIds, checkReceived, checkSwapPrice, CheckRefusal, CL_CONFIG_NFT, foreignInputRefusal, fullRangePool as poolRead, ld2Priced, ld2VenueOut, VENUE_WORDS, type Ld2QuotedVenue, type PriceCheck } from "./wallet/checks.ts";
+import { assertOwnIds, checkReceived, checkSwapPrice, CheckRefusal, CL_CONFIG_NFT, cancelInputRefusal, foreignInputRefusal, fullRangePool as poolRead, ld2Priced, ld2VenueOut, VENUE_WORDS, type Ld2QuotedVenue, type PriceCheck } from "./wallet/checks.ts";
 import { nodeTxId, reducedOf, unreadableTree } from "./wallet/key.ts";
 import type { ErgoScan } from "./wallet/ergoscan.ts";
 
@@ -281,10 +281,10 @@ interface Checked {
   unvalued?: readonly string[];
   /**
    * The boxes it may spend beside the wallet's own, by id: the venues of a swap, the pool or the position of
-   * a change, none for a new order. "returned": a cancel, whose rule counts every other box it spends as
-   * the wallet's to get back.
+   * a change, none for a new order. `cancels`: the order a cancel takes back, alone but for
+   * the fee box a limit order of the old contracts keeps beside it.
    */
-  spends: readonly string[] | "returned";
+  spends: readonly string[] | { cancels: string };
   /** Legs on venues the owner lets go unchecked and that name no box (checks.ts PriceCheck). */
   unnamed?: number;
   /** nanoERG the transaction moves at least, by the pools it spends: the limits count this when the quote of what leaves is lower. */
@@ -306,10 +306,8 @@ async function finish(ctx: ActionContext, checked: Checked): Promise<Record<stri
   if (config.maxErgPerTx === 0n || config.maxErgPerDay === 0n) {
     throw new PolicyRefusal("the owner has given this agent no allowance yet: ERGODEX_AGENT_MAX_ERG_PER_TX and ERGODEX_AGENT_MAX_ERG_PER_DAY are 0 by default. Until the owner sets them it only reads.");
   }
-  if (checked.spends !== "returned") {
-    const foreign = foreignInputRefusal(checked.unsigned, ownTrees(config), checked.spends, checked.unnamed ?? 0);
-    if (foreign) throw new PolicyRefusal(`nothing was signed: ${foreign}`);
-  }
+  const foreign = "cancels" in checked.spends ? cancelInputRefusal(checked.unsigned, ownTrees(config), checked.spends.cancels) : foreignInputRefusal(checked.unsigned, ownTrees(config), checked.spends, checked.unnamed ?? 0);
+  if (foreign) throw new PolicyRefusal(`nothing was signed: ${foreign}`);
   const quoted = await valueOut(ctx, checked.net, checked.unvalued);
   const value = checked.atLeast != null && checked.atLeast > quoted ? checked.atLeast : quoted;
   if (value > config.maxErgPerTx) throw new PolicyRefusal(`this would take ${nanoText(value)} ERG out of the wallet; the owner's limit is ${nanoText(config.maxErgPerTx)} ERG per transaction`);
@@ -805,7 +803,7 @@ async function ld2Cancel(ctx: ActionContext, boxId: string, built: any): Promise
     extra.reducedTxId = nodeTxId(tx);
   }
   const decoded: Ld2Order | null = decodeLd2Order(order as never);
-  return finish(ctx, { kind: "cancel", summary: `cancel LithosDex V2 ${decoded?.kind ?? info.tree} order ${boxId.slice(0, 8)}`, unsigned: tx, net, spends: "returned", reduced, extra });
+  return finish(ctx, { kind: "cancel", summary: `cancel LithosDex V2 ${decoded?.kind ?? info.tree} order ${boxId.slice(0, 8)}`, unsigned: tx, net, spends: { cancels: boxId }, reduced, extra });
 }
 
 /* ---------------- Schemas ---------------- */
@@ -1042,7 +1040,7 @@ export const ACTION_TOOLS: readonly ActionTool[] = [
       }
       if (venue === "lithos-v2") throw new PolicyRefusal("nothing was signed: the box is not a LithosDex V2 order");
       const net = flows(ctx, built.unsigned, cancelRule(boxId, ORDER_MINER_FEE), "the cancel");
-      return finish(ctx, { kind: "cancel", summary: `cancel order ${boxId.slice(0, 8)}`, unsigned: built.unsigned, net, spends: "returned" });
+      return finish(ctx, { kind: "cancel", summary: `cancel order ${boxId.slice(0, 8)}`, unsigned: built.unsigned, net, spends: { cancels: boxId } });
     },
   },
   {
@@ -1550,13 +1548,20 @@ function adjustedReserves(read: ClBox, change: { action: "remove"; percent: numb
 
 /**
  * The range a planned position really has, computed here from its reserves and virtual reserves
- * (position-math.ts humanRange) and held to the prices asked for: within 1 % (the plan rounds to raw units).
+ * (position-math.ts humanRange) and held to the prices asked for: within 1 %, and the few raw units the
+ * plan rounds by, which move the range of a small position in a token of few decimals by more than that.
+ * How much they may is counted from the range asked for and the amounts deposited, not from the plan's word.
  */
 function rangeAsAsked(shown: Reserves, range: Args, decimalsX: number, decimalsY: number): void {
   const asked = { lo: Number(range.priceLower), hi: Number(range.priceUpper) };
   if (!(asked.lo > 0) || !(asked.hi > asked.lo) || !Number.isFinite(asked.hi)) throw new PolicyRefusal("priceLower and priceUpper must be positive decimals, priceUpper the higher one, as text");
-  const real = shown.x + shown.vx > 0n && shown.y + shown.vy > 0n ? humanRange(shown, 10 ** (decimalsX - decimalsY)) : null;
-  const near = (a: number, b: number) => Math.abs(a / b - 1) <= 0.01;
+  const scale = 10 ** (decimalsX - decimalsY);
+  const real = shown.x + shown.vx > 0n && shown.y + shown.vy > 0n ? humanRange(shown, scale) : null;
+  const [low, high] = [Math.sqrt(asked.lo / scale), Math.sqrt(asked.hi / scale)];
+  // The least liquidity these amounts give anywhere inside that range, and with it the fewest virtual units.
+  const least = Math.max(Number(shown.x) / (1 / low - 1 / high), Number(shown.y) / (high - low));
+  const room = 0.01 + 4 / Math.min(least / high, least * low);
+  const near = (a: number, b: number) => Math.abs(a / b - 1) <= room;
   if (!real || !near(real.lo, asked.lo) || !near(real.hi, asked.hi)) throw new PolicyRefusal(`nothing was signed: the planned position works from ${real ? `${Number(real.lo.toPrecision(6))} to ${Number(real.hi.toPrecision(6))}` : "no readable range"}, not from ${String(range.priceLower)} to ${String(range.priceUpper)}`);
 }
 
