@@ -21,15 +21,20 @@
  * form the ErgoDEX endpoint makes for it (the key's library reads the V2 order tree but cannot evaluate it),
  * once that form is read as the very transaction checked here (wallet/key.ts reducedOf).
  *
+ * Every signature also passes one rule whatever the action: beside the wallet's own boxes the transaction
+ * spends exactly the boxes the action names (a route's pools, the pool or position of a change) and no
+ * other, because the wallet's key opens its own orders too (wallet/checks.ts foreignInputRefusal).
+ *
  * What this cannot judge is the market price itself: a quote comes from the remote endpoint, and a pool
- * can be thin or pushed. The limits (and the price impact cap) bound what one transaction and one day
- * can cost whatever the quote says.
+ * can be thin or pushed. For ERG that leaves, the limits bound what one transaction and one day can cost
+ * whatever the quote says. For a token that leaves, they count its worth by the endpoint's quote (a sale
+ * for ERG: at least what the pools it spends pay), so for tokens they hold as far as the endpoint is honest.
  */
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { addressTree, boxIdOf, checkSignature, ERG_ID, orderSignErg, swapErgExtra, type TxBox } from "./shared/sign-check-model.ts";
 import { cancelRule, checkFlows, clBox, clChangeRule, clCreateRule, clWithdrawRule, cpCreateRule, cpDepositRule, cpMintRule, cpRedeemRule, lithosV2CancelRule, MINER_FEE_TREE, type ClBox, type RuleOf } from "./shared/sign-check-ops.ts";
-import { addAmounts, maxRemoveShare, removeAmounts, type Reserves } from "./shared/position-math.ts";
+import { addAmounts, humanRange, maxRemoveShare, removeAmounts, type Reserves } from "./shared/position-math.ts";
 import { boughtOrderRule, LIMIT_EXECUTORS, limitExpiryBlocks, lithosV2OrderRule, OUR_EXECUTORS, priceRatio, shortPrice, v3OrderRule, v3OrderTree, type Ratio } from "./shared/sign-check-orders.ts";
 import { decodeLd2Order, LD2_CANCEL_EXTENSION, ld2CancelInfo, ld2KindOfTree, type Ld2Order } from "./shared/venues/lithos-v2-orders/orders.ts";
 import { LD2_DEFAULTS } from "./shared/venues/lithos-v2-orders/constants.ts";
@@ -40,7 +45,7 @@ import { nanoText, policyApproved, policyHash, publicConfig, stopRefusal, type A
 import type { History, Ledger } from "./ledger.ts";
 import { CODE_LENGTH, createOffer, LINK, type EventBody, type EventRow, type SignedTx } from "./link.ts";
 import { RemoteRefusal, type Remote } from "./remote.ts";
-import { assertOwnIds, checkSwapPrice, CheckRefusal, ld2Priced, ld2VenueOut, VENUE_WORDS, type Ld2QuotedVenue } from "./wallet/checks.ts";
+import { assertOwnIds, checkReceived, checkSwapPrice, CheckRefusal, CL_CONFIG_NFT, foreignInputRefusal, fullRangePool as poolRead, ld2Priced, ld2VenueOut, VENUE_WORDS, type Ld2QuotedVenue, type PriceCheck } from "./wallet/checks.ts";
 import { nodeTxId, reducedOf, unreadableTree } from "./wallet/key.ts";
 import type { ErgoScan } from "./wallet/ergoscan.ts";
 
@@ -92,6 +97,10 @@ const ORDER_MINER_FEE = 2_000_000n;
  * endpoint's own minimum for a new plan may be higher (an hour by default) and it refuses less.
  */
 const DCA_MIN_INTERVAL_BLOCKS = DCA3_FLOOR_INTERVAL_BLOCKS;
+/** The longest a smart order may stand, in blocks (a day; the endpoint offers 30): its price is of now. */
+const SMART_MAX_EXPIRY_BLOCKS = 720;
+/** The most confirmed blocks a stop may wait for (the endpoint sets 3): a huge number would keep it from ever firing. */
+const STOP_MAX_CONFIRM_BLOCKS = 10;
 /** The pool's ERG floor in words, for the description and the refusal (the remote build_pool_create says the same). */
 const POOL_FLOOR = "a Full range pool with ERG needs MORE than 2.4 ERG on the ERG side (more than 2400000000 raw), and 2.4 ERG of it stays in the pool for good: nobody can ever withdraw it. A token/token pool locks 2.6 ERG of the wallet the same way. With less ERG, do not stop at this: open a wide Concentrated (V3) position for the same amount with v3_position (for example from half to double the current price); it does not need the 2.4 ERG";
 
@@ -166,6 +175,8 @@ export function swapOutputsRefusal(unsigned: unknown, own: ReadonlySet<string>, 
   }
   const allowed = new Set<string>(venues.map((box) => box.ergoTree));
   for (const box of tx.dataInputs ?? []) {
+    // Only the pinned config box (its NFT) names a receiver: anyone can make a box with a script of theirs in R4.
+    if (box.assets?.[0]?.tokenId !== CL_CONFIG_NFT) continue;
     const receiver = collBytes(box.additionalRegisters?.R4);
     if (receiver) allowed.add(receiver);
   }
@@ -251,7 +262,7 @@ async function valueOut(ctx: ActionContext, net: Map<string, bigint>, unvalued: 
       if (error instanceof RemoteRefusal) throw new PolicyRefusal(`cannot value token ${id.slice(0, 8)}... in ERG (${error.message}); the limits cannot be checked`);
       throw error;
     }
-    if (!/^\d+$/.test(String(quote.amountOutRaw ?? ""))) throw new PolicyRefusal("cannot value a token in ERG; the limits cannot be checked");
+    if (!/^[1-9]\d*$/.test(String(quote.amountOutRaw ?? ""))) throw new PolicyRefusal(`cannot value token ${id.slice(0, 8)}... in ERG; the limits cannot be checked`);
     total += BigInt(String(quote.amountOutRaw));
   }
   return total;
@@ -268,6 +279,16 @@ interface Checked {
    * created (it goes into the pool box) and the LP tokens of a withdrawal (they come back as both assets).
    */
   unvalued?: readonly string[];
+  /**
+   * The boxes it may spend beside the wallet's own, by id: the venues of a swap, the pool or the position of
+   * a change, none for a new order. "returned": a cancel, whose rule counts every other box it spends as
+   * the wallet's to get back.
+   */
+  spends: readonly string[] | "returned";
+  /** Legs on venues the owner lets go unchecked and that name no box (checks.ts PriceCheck). */
+  unnamed?: number;
+  /** nanoERG the transaction moves at least, by the pools it spends: the limits count this when the quote of what leaves is lower. */
+  atLeast?: bigint;
   extra?: Record<string, unknown>;
   /**
    * The checked transaction's reduced form (base64), already read against it (key.ts reducedOf): the agent's
@@ -285,7 +306,12 @@ async function finish(ctx: ActionContext, checked: Checked): Promise<Record<stri
   if (config.maxErgPerTx === 0n || config.maxErgPerDay === 0n) {
     throw new PolicyRefusal("the owner has given this agent no allowance yet: ERGODEX_AGENT_MAX_ERG_PER_TX and ERGODEX_AGENT_MAX_ERG_PER_DAY are 0 by default. Until the owner sets them it only reads.");
   }
-  const value = await valueOut(ctx, checked.net, checked.unvalued);
+  if (checked.spends !== "returned") {
+    const foreign = foreignInputRefusal(checked.unsigned, ownTrees(config), checked.spends, checked.unnamed ?? 0);
+    if (foreign) throw new PolicyRefusal(`nothing was signed: ${foreign}`);
+  }
+  const quoted = await valueOut(ctx, checked.net, checked.unvalued);
+  const value = checked.atLeast != null && checked.atLeast > quoted ? checked.atLeast : quoted;
   if (value > config.maxErgPerTx) throw new PolicyRefusal(`this would take ${nanoText(value)} ERG out of the wallet; the owner's limit is ${nanoText(config.maxErgPerTx)} ERG per transaction`);
   const day = ledger.spent();
   if (day.erg + value > config.maxErgPerDay) throw new PolicyRefusal(`with this the last 24 hours come to ${nanoText(day.erg + value)} ERG; the owner's limit is ${nanoText(config.maxErgPerDay)} ERG`);
@@ -324,7 +350,8 @@ async function finish(ctx: ActionContext, checked: Checked): Promise<Record<stri
   // And once more right before the signature: the checks above asked the network and took their time.
   const late = stopRefusal(config);
   if (late) throw new PolicyRefusal(`nothing was signed: ${late}`);
-  const entry = ledger.reserve(checked.kind, value);
+  const entry = ledger.reserve(checked.kind, value, { maxErg: config.maxErgPerDay, maxCount: config.maxTxPerDay });
+  if (!entry) throw new PolicyRefusal("nothing was signed: another process of this wallet used up what was left of the owner's 24 hour limits in the meantime");
   let signedText: string;
   try {
     signedText = await ctx.sign(checked.unsigned, prepared, checked.reduced != null ? { reduced: checked.reduced } : undefined);
@@ -335,7 +362,12 @@ async function finish(ctx: ActionContext, checked: Checked): Promise<Record<stri
   }
   // Signed: the reservation stays whatever happens to the relay (the signed bytes exist).
   const sent = await relay(ctx, signedText);
-  ledger.settle(entry, sent.txId);
+  try {
+    ledger.settle(entry, sent.txId);
+  } catch (error) {
+    // Signed and relayed already: the reservation stands without its id, and the answer still names the transaction.
+    ctx.log?.({ type: "agent_ledger_settle_failed", txId: sent.txId, error: error instanceof Error ? error.message.slice(0, 120) : "error" });
+  }
   ctx.history?.add({ at: new Date().toISOString(), kind: checked.kind, summary: checked.summary, erg: value.toString(), txId: sent.txId, status: sent.ok ? "sent" : "unsent", via: sent.via });
   ctx.log?.({ type: sent.ok ? "agent_sent" : "agent_unsent", kind: checked.kind, txId: sent.txId, via: sent.via, erg: value.toString() });
   ctx.onSigned?.({ txId: sent.txId, sent: sent.ok, via: sent.via, kind: checked.kind, valueErg: value.toString(), ...previewRows(config, checked.net) });
@@ -373,16 +405,17 @@ async function relay(ctx: ActionContext, signedText: string): Promise<{ ok: bool
   let first = "";
   try {
     const sent = await ctx.remote.call("submit_signed_tx", { tx: signedText });
-    const txId = String(sent?.txId ?? mine);
-    if (mine && txId !== mine) ctx.log?.({ type: "agent_relay_id_differs", own: mine, relayed: txId });
-    return { ok: true, txId, via: "ergodex", reason: "" };
+    const relayed = String(sent?.txId ?? mine);
+    if (mine && relayed !== mine) ctx.log?.({ type: "agent_relay_id_differs", own: mine, relayed });
+    // The id of what was signed here; the relay's own word only when the signer's answer named none.
+    return { ok: true, txId: mine || relayed, via: "ergodex", reason: "" };
   } catch (error) {
     first = error instanceof Error ? error.message.slice(0, 160) : "error";
   }
   if (!ctx.scan) return { ok: false, txId: mine, via: null, reason: `ErgoDEX: ${first}` };
   try {
     const txId = await ctx.scan.submit(signedText);
-    return { ok: true, txId, via: "ergoscan", reason: "" };
+    return { ok: true, txId: mine || txId, via: "ergoscan", reason: "" };
   } catch (error) {
     return { ok: false, txId: mine, via: null, reason: `ErgoDEX: ${first}; ErgoScan: ${error instanceof Error ? error.message.slice(0, 160) : "error"}` };
   }
@@ -505,6 +538,7 @@ function readStop(quote: any, want: { sell: string; buy: string; amount: bigint;
     return { num: BigInt(String(r.num)), den: BigInt(String(r.den)) };
   };
   if (!same(quote.assetIn, want.sell) || !same(quote.assetOut, want.buy) || !same(quote.amountInRaw, want.amount) || !Number.isInteger(quote.confirmBlocks) || quote.slippageBps !== asked.slippageBps) throw new PolicyRefusal("nothing was signed: the stop's quote is not for this request");
+  if (quote.confirmBlocks < 1 || quote.confirmBlocks > STOP_MAX_CONFIRM_BLOCKS) throw new PolicyRefusal(`nothing was signed: the stop would wait for ${quote.confirmBlocks} confirmed blocks, not 1 to ${STOP_MAX_CONFIRM_BLOCKS}`);
   if (Boolean(asked.tp) !== Boolean(quote.tp)) throw new PolicyRefusal("nothing was signed: the stop's quote is not for this request");
   const stop = ratio(quote.stop);
   const floor = ratio(quote.floor);
@@ -715,7 +749,7 @@ async function ld2Placed(ctx: ActionContext, built: any, asked: Ld2Asked): Promi
     extra.priceCheck = { amountInRaw: floor.amountIn.toString(), minOutRaw: floor.minOut.toString(), marketOutRaw: market.out.toString(), underMarketBps: bps, venues: market.venues };
   }
   const what = asked.kind === "swap" ? "protected swap" : asked.kind === "twap" ? `TWAP in ${asked.chunks} chunks` : `partial limit at ${asked.price}`;
-  return finish(ctx, { kind: LD2_ACTION[asked.kind], summary: `LithosDex V2 ${what}: sell ${asked.amount} of ${asked.sell.slice(0, 8)} for ${asked.buy.slice(0, 8)}`, unsigned: built.unsigned, net, extra });
+  return finish(ctx, { kind: LD2_ACTION[asked.kind], summary: `LithosDex V2 ${what}: sell ${asked.amount} of ${asked.sell.slice(0, 8)} for ${asked.buy.slice(0, 8)}`, unsigned: built.unsigned, net, spends: [], extra });
 }
 
 /** The pair of a V2 order: two different assets, both on the owner's allowlist. */
@@ -771,7 +805,7 @@ async function ld2Cancel(ctx: ActionContext, boxId: string, built: any): Promise
     extra.reducedTxId = nodeTxId(tx);
   }
   const decoded: Ld2Order | null = decodeLd2Order(order as never);
-  return finish(ctx, { kind: "cancel", summary: `cancel LithosDex V2 ${decoded?.kind ?? info.tree} order ${boxId.slice(0, 8)}`, unsigned: tx, net, reduced, extra });
+  return finish(ctx, { kind: "cancel", summary: `cancel LithosDex V2 ${decoded?.kind ?? info.tree} order ${boxId.slice(0, 8)}`, unsigned: tx, net, spends: "returned", reduced, extra });
 }
 
 /* ---------------- Schemas ---------------- */
@@ -919,16 +953,23 @@ export const ACTION_TOOLS: readonly ActionTool[] = [
       if (legs.length === 0 || legs.length > 8) throw new PolicyRefusal("nothing was signed: the route cannot be read");
       const out = BigInt(quote.amountOutRaw);
       const min = BigInt(quote.minOutRaw);
+      if (min <= 0n) throw new PolicyRefusal("nothing was signed: the quote's minimum is nothing");
+      // The caller's own floor is held here too, not only by the endpoint that built the transaction.
+      if (args.minOutRaw != null && args.minOutRaw !== "") {
+        if (!/^\d{1,40}$/.test(String(args.minOutRaw))) throw new PolicyRefusal("nothing was signed: minOutRaw must be a raw integer as text");
+        if (min < BigInt(String(args.minOutRaw))) throw new PolicyRefusal(`nothing was signed: the price moved, the minimum is now ${min}, under your floor ${String(args.minOutRaw)}`);
+      }
       // The minimum is the quote's own output less at most the slippage asked for (one raw unit of rounding).
       if (min * 10_000n + 10_000n < out * BigInt(10_000 - slippageBps)) throw new PolicyRefusal("nothing was signed: the minimum is further under the quote than the slippage asked for");
       const impact = Math.max(0, ...legs.map((leg) => (typeof leg.priceImpactBps === "number" ? leg.priceImpactBps : 0)));
       if (impact > ctx.config.maxPriceImpactBps) throw new PolicyRefusal(`price impact ${impact} bps is over the owner's cap of ${ctx.config.maxPriceImpactBps} bps: trade a smaller amount`);
+      const ergExtra = swapErgExtra(legs.map((leg) => String(leg.venueId)), false, buy);
       const result = checkSignature(built.unsigned, {
         ownTrees: ownTrees(ctx.config),
         spend: { assetId: sell, amount },
         receive: { assetId: buy, min },
         minerFee: SWAP_MINER_FEE,
-        ergExtra: swapErgExtra(legs.map((leg) => String(leg.venueId)), false, buy),
+        ergExtra,
       });
       if (!result.ok) throw new PolicyRefusal(`nothing was signed: the transaction does not match the quote (${result.reason})`);
       const stranger = swapOutputsRefusal(built.unsigned, new Set(ownTrees(ctx.config)), SWAP_MINER_FEE, legs.some((leg) => leg.venueId === "machina-v1"), ctx.config.pools);
@@ -936,7 +977,9 @@ export const ACTION_TOOLS: readonly ActionTool[] = [
       // Each leg against the venue box this transaction spends and the data inputs its contract reads (wallet/checks.ts).
       const spent = built.unsigned as { inputs?: Box[]; dataInputs?: Box[] };
       const price = own(() => checkSwapPrice({ assetIn: sell, assetOut: buy, amountInRaw: quote.amountInRaw, legs: quote.legs }, spent.inputs as never, ctx.config.maxSlippageBps, ctx.config.uncheckedVenues, (Array.isArray(spent.dataInputs) ? spent.dataInputs : []) as never));
-      return finish(ctx, { kind: "swap", summary: `swap ${amount} of ${sell.slice(0, 8)} for at least ${min} of ${buy.slice(0, 8)}`, unsigned: built.unsigned, net: result.net, extra: { amountOutRaw: String(out), minOutRaw: String(min), priceImpactBps: impact, venues: legs.map((leg) => leg.venueId), priceCheck: price.legs } });
+      // What the pools pay has to arrive in this wallet, not only leave the pools.
+      own(() => checkReceived(price, (result.net.get(buy) ?? 0n) + (buy === ERG_ID ? SWAP_MINER_FEE + ergExtra : 0n), ctx.config.maxSlippageBps));
+      return finish(ctx, { kind: "swap", summary: `swap ${amount} of ${sell.slice(0, 8)} for at least ${min} of ${buy.slice(0, 8)}`, unsigned: built.unsigned, net: result.net, ...venuesOf(price, buy), extra: { amountOutRaw: String(out), minOutRaw: String(min), priceImpactBps: impact, venues: legs.map((leg) => leg.venueId), priceCheck: price.legs } });
     },
   },
   {
@@ -972,7 +1015,7 @@ export const ACTION_TOOLS: readonly ActionTool[] = [
         minerFee: ORDER_MINER_FEE,
         ergExtra: orderSignErg(sell),
       }), "the order");
-      return finish(ctx, { kind: "limit", summary: `limit: sell ${amount} of ${sell.slice(0, 8)} for ${buy.slice(0, 8)} at ${limitText}`, unsigned: built.unsigned, net, extra: { orderId: built.orderId ?? null } });
+      return finish(ctx, { kind: "limit", summary: `limit: sell ${amount} of ${sell.slice(0, 8)} for ${buy.slice(0, 8)} at ${limitText}`, unsigned: built.unsigned, net, spends: [], extra: { orderId: built.orderId ?? null } });
     },
   },
   {
@@ -999,7 +1042,7 @@ export const ACTION_TOOLS: readonly ActionTool[] = [
       }
       if (venue === "lithos-v2") throw new PolicyRefusal("nothing was signed: the box is not a LithosDex V2 order");
       const net = flows(ctx, built.unsigned, cancelRule(boxId, ORDER_MINER_FEE), "the cancel");
-      return finish(ctx, { kind: "cancel", summary: `cancel order ${boxId.slice(0, 8)}`, unsigned: built.unsigned, net });
+      return finish(ctx, { kind: "cancel", summary: `cancel order ${boxId.slice(0, 8)}`, unsigned: built.unsigned, net, spends: "returned" });
     },
   },
   {
@@ -1049,7 +1092,7 @@ export const ACTION_TOOLS: readonly ActionTool[] = [
         minerFee: ORDER_MINER_FEE,
         ergExtra: orderSignErg(sell, parts),
       }), "the plan");
-      return finish(ctx, { kind: "dca", summary: `DCA: ${amount} of ${sell.slice(0, 8)} into ${buy.slice(0, 8)}, ${parts} parts every ${intervalBlocks} blocks${cond ? `, only while ${cond.conditions.map(conditionShort).join(" and ")}` : ""}`, unsigned: built.unsigned, net, extra: { orderId: built.orderId ?? null, partRaw: String(part), executorFeeRaw: quote.feeRaw ?? null, planDays: Number((expiryBlocks / 720).toFixed(2)), ...(Array.isArray(quote.tellTheOwner) ? { tellTheOwner: quote.tellTheOwner.filter((line: unknown) => typeof line === "string").slice(0, 16) } : {}) } });
+      return finish(ctx, { kind: "dca", summary: `DCA: ${amount} of ${sell.slice(0, 8)} into ${buy.slice(0, 8)}, ${parts} parts every ${intervalBlocks} blocks${cond ? `, only while ${cond.conditions.map(conditionShort).join(" and ")}` : ""}`, unsigned: built.unsigned, net, spends: [], extra: { orderId: built.orderId ?? null, partRaw: String(part), executorFeeRaw: quote.feeRaw ?? null, planDays: Number((expiryBlocks / 720).toFixed(2)), ...(Array.isArray(quote.tellTheOwner) ? { tellTheOwner: quote.tellTheOwner.filter((line: unknown) => typeof line === "string").slice(0, 16) } : {}) } });
     },
   },
   {
@@ -1087,7 +1130,7 @@ export const ACTION_TOOLS: readonly ActionTool[] = [
         minerFee: ORDER_MINER_FEE,
         ergExtra: orderSignErg(sell),
       }), "the stop");
-      return finish(ctx, { kind: "stop", summary: `stop: sell ${amount} of ${sell.slice(0, 8)} at ${quote.stopPrice}, floor ${quote.floorPrice}`, unsigned: built.unsigned, net, extra: { orderId: built.orderId ?? null, stopPrice: quote.stopPrice, floorPrice: quote.floorPrice, takeProfitPrice: quote.tpPrice ?? null, slippageBps } });
+      return finish(ctx, { kind: "stop", summary: `stop: sell ${amount} of ${sell.slice(0, 8)} at ${quote.stopPrice}, floor ${quote.floorPrice}`, unsigned: built.unsigned, net, spends: [], extra: { orderId: built.orderId ?? null, stopPrice: quote.stopPrice, floorPrice: quote.floorPrice, takeProfitPrice: quote.tpPrice ?? null, slippageBps } });
     },
   },
   {
@@ -1148,7 +1191,7 @@ export const ACTION_TOOLS: readonly ActionTool[] = [
       if (stranger) throw new PolicyRefusal(`nothing was signed: ${stranger}`);
       const spent = built.unsigned as { inputs?: Box[]; dataInputs?: Box[] };
       const price = own(() => checkSwapPrice({ assetIn: sell, assetOut: buy, amountInRaw: quote.amountInRaw, legs: quote.legs }, spent.inputs as never, ctx.config.maxSlippageBps, ctx.config.uncheckedVenues, (Array.isArray(spent.dataInputs) ? spent.dataInputs : []) as never));
-      return finish(ctx, { kind: "swap", summary: `buy ${out} of ${buy.slice(0, 8)} for ${amount} of ${sell.slice(0, 8)}, protected: stop at ${guard.stopPrice}, floor ${guard.floorPrice}${tp ? `, take profit ${guard.tpPrice}` : ""}`, unsigned: built.unsigned, net, extra: { orderId: built.orderId ?? null, amountOutRaw: String(out), boughtStandsIn: "the order, not the wallet", stopPrice: guard.stopPrice, floorPrice: guard.floorPrice, takeProfitPrice: guard.tpPrice ?? null, stopSlippageBps: asked.slippageBps, priceImpactBps: impact, venues: legs.map((leg) => leg.venueId), priceCheck: price.legs } });
+      return finish(ctx, { kind: "swap", summary: `buy ${out} of ${buy.slice(0, 8)} for ${amount} of ${sell.slice(0, 8)}, protected: stop at ${guard.stopPrice}, floor ${guard.floorPrice}${tp ? `, take profit ${guard.tpPrice}` : ""}`, unsigned: built.unsigned, net, ...venuesOf(price, buy), extra: { orderId: built.orderId ?? null, amountOutRaw: String(out), boughtStandsIn: "the order, not the wallet", stopPrice: guard.stopPrice, floorPrice: guard.floorPrice, takeProfitPrice: guard.tpPrice ?? null, stopSlippageBps: asked.slippageBps, priceImpactBps: impact, venues: legs.map((leg) => leg.venueId), priceCheck: price.legs } });
     },
   },
   {
@@ -1173,6 +1216,9 @@ export const ACTION_TOOLS: readonly ActionTool[] = [
       if (!/^[1-9]\d*$/.test(String(offer.minOutRaw)) || !Number.isInteger(offer.expiryBlocks) || !same(built?.order?.sell, sell) || !same(built?.order?.buy, buy) || !same(built?.order?.amountRaw, amount)) {
         throw new PolicyRefusal("nothing was signed: the offer is not for this request");
       }
+      // The guarantee is the offer's own output less at most the slippage asked for (one raw unit of rounding), and it stands for a day at most.
+      if (BigInt(offer.minOutRaw) * 10_000n + 10_000n < digitsOf(offer.amountOutRaw, "output") * BigInt(10_000 - slippageBps)) throw new PolicyRefusal("nothing was signed: the guaranteed minimum is further under the offer than the slippage asked for");
+      if (offer.expiryBlocks < 1 || offer.expiryBlocks > SMART_MAX_EXPIRY_BLOCKS) throw new PolicyRefusal(`nothing was signed: the order would stand for ${offer.expiryBlocks} blocks, over ${SMART_MAX_EXPIRY_BLOCKS}`);
       const net = flows(ctx, built.unsigned, v3OrderRule({
         owner: ctx.config.address,
         givenId: sell,
@@ -1185,7 +1231,7 @@ export const ACTION_TOOLS: readonly ActionTool[] = [
         minerFee: ORDER_MINER_FEE,
         ergExtra: orderSignErg(sell),
       }), "the order");
-      return finish(ctx, { kind: "smart", summary: `smart order: sell ${amount} of ${sell.slice(0, 8)} for at least ${offer.minOutRaw} of ${buy.slice(0, 8)}`, unsigned: built.unsigned, net, extra: { orderId: built.orderId ?? null, minOutRaw: String(offer.minOutRaw) } });
+      return finish(ctx, { kind: "smart", summary: `smart order: sell ${amount} of ${sell.slice(0, 8)} for at least ${offer.minOutRaw} of ${buy.slice(0, 8)}`, unsigned: built.unsigned, net, spends: [], extra: { orderId: built.orderId ?? null, minOutRaw: String(offer.minOutRaw) } });
     },
   },
   {
@@ -1285,10 +1331,10 @@ export const ACTION_TOOLS: readonly ActionTool[] = [
       const nftId = String(minted?.nftId ?? "");
       const firstInput = (minted?.unsigned as { inputs?: { boxId?: string }[] } | null)?.inputs?.[0]?.boxId;
       if (!HEX64.test(nftId) || nftId !== firstInput) throw new PolicyRefusal("nothing was signed: the pool NFT is not this transaction's own");
-      const mint = await finish(ctx, { kind: "pool", summary: `new pool ${xId.slice(0, 8)}/${yId.slice(0, 8)}, step 1 of 2: mint the pool NFT`, unsigned: minted.unsigned, net: flows(ctx, minted.unsigned, cpMintRule(), "the new pool"), extra: { nftId } });
+      const mint = await finish(ctx, { kind: "pool", summary: `new pool ${xId.slice(0, 8)}/${yId.slice(0, 8)}, step 1 of 2: mint the pool NFT`, unsigned: minted.unsigned, net: flows(ctx, minted.unsigned, cpMintRule(), "the new pool"), spends: [], extra: { nftId } });
       if (mint.status !== "sent") return { ...mint, step: 1, steps: 2, note: `${String(mint.note)} Step 2 (the pool itself) is built only after step 1 is on its way.` };
       const created = await ctx.remote.call("build_pool_create", { ...pool, step: "create", nftId, ...wallet(ctx.config) });
-      const create = await finish(ctx, { kind: "pool", summary: `new pool ${xId.slice(0, 8)}/${yId.slice(0, 8)}, step 2 of 2: open the pool`, unsigned: created.unsigned, net: flows(ctx, created.unsigned, cpCreateRule({ xId, yId, x, y, nftId }), "the new pool"), unvalued: [nftId], extra: { poolId: created.poolId ?? nftId, lpId: created.lpId ?? null } });
+      const create = await finish(ctx, { kind: "pool", summary: `new pool ${xId.slice(0, 8)}/${yId.slice(0, 8)}, step 2 of 2: open the pool`, unsigned: created.unsigned, net: flows(ctx, created.unsigned, cpCreateRule({ xId, yId, x, y, nftId }), "the new pool"), spends: [], unvalued: [nftId], extra: { poolId: created.poolId ?? nftId, lpId: created.lpId ?? null } });
       return { ...create, step: 2, steps: 2, mintTxId: mint.txId };
     },
   },
@@ -1316,9 +1362,10 @@ export const ACTION_TOOLS: readonly ActionTool[] = [
       const shown = { tokenX, tokenY, x: whole(plan?.x), y: whole(plan?.y), vx: whole(plan?.vx), vy: whole(plan?.vy), feePpm: BigInt(feePpm) };
       // The side that was named is the amount that was named; the other one is the plan's and is capped by the limits below.
       if (!same(plan?.tokenX, tokenX) || !same(plan?.tokenY, tokenY) || plan?.feePpm !== feePpm || (side === "x" ? shown.x : shown.y) !== named) throw new PolicyRefusal("nothing was signed: the position plan is not for this request");
+      rangeAsAsked(shown, range, ctx.config.tokens.get(tokenX) as number, ctx.config.tokens.get(tokenY) as number);
       const built = await ctx.remote.call("build_v3_position", { ...range, expect: { x: shown.x.toString(), y: shown.y.toString() }, ...wallet(ctx.config), minerFee: Number(ORDER_MINER_FEE) });
       const net = flows(ctx, built.unsigned, clCreateRule(shown, ORDER_MINER_FEE), "the position");
-      return finish(ctx, { kind: "pool", summary: `V3 position ${tokenX.slice(0, 8)}/${tokenY.slice(0, 8)}, range ${String(range.priceLower)} to ${String(range.priceUpper)}`, unsigned: built.unsigned, net, extra: { positionId: built.positionId ?? null, priceCurrent: plan.priceCurrent ?? null, xRaw: shown.x.toString(), yRaw: shown.y.toString() } });
+      return finish(ctx, { kind: "pool", summary: `V3 position ${tokenX.slice(0, 8)}/${tokenY.slice(0, 8)}, range ${String(range.priceLower)} to ${String(range.priceUpper)}`, unsigned: built.unsigned, net, spends: [], extra: { positionId: built.positionId ?? null, priceCurrent: plan.priceCurrent ?? null, xRaw: shown.x.toString(), yRaw: shown.y.toString() } });
     },
   },
   {
@@ -1333,8 +1380,9 @@ export const ACTION_TOOLS: readonly ActionTool[] = [
       const side = args.side === "y" ? "y" : "x";
       const amount = rawAmount(args, "amount");
       const built = await ctx.remote.call("build_pool_deposit", { poolId: ids.poolId, side, amount: amount.toString(), ...wallet(ctx.config) });
+      const poolBox = ownPoolBox(ctx, built?.unsigned, ids);
       const net = flows(ctx, built.unsigned, cpDepositRule(ids, side, amount), "the deposit");
-      return finish(ctx, { kind: "pool", summary: `deposit ${amount} (side ${side}) into pool ${ids.poolId.slice(0, 8)}`, unsigned: built.unsigned, net });
+      return finish(ctx, { kind: "pool", summary: `deposit ${amount} (side ${side}) into pool ${ids.poolId.slice(0, 8)}`, unsigned: built.unsigned, net, spends: [poolBox] });
     },
   },
   {
@@ -1348,8 +1396,9 @@ export const ACTION_TOOLS: readonly ActionTool[] = [
       const ids = await poolIds(ctx, args);
       const lp = rawAmount(args, "lp");
       const built = await ctx.remote.call("build_pool_redeem", { poolId: ids.poolId, lp: lp.toString(), ...wallet(ctx.config) });
+      const poolBox = ownPoolBox(ctx, built?.unsigned, ids);
       const net = flows(ctx, built.unsigned, cpRedeemRule(ids, lp), "the withdrawal");
-      return finish(ctx, { kind: "pool", summary: `redeem ${lp} LP of pool ${ids.poolId.slice(0, 8)}`, unsigned: built.unsigned, net, unvalued: [ids.lpId] });
+      return finish(ctx, { kind: "pool", summary: `redeem ${lp} LP of pool ${ids.poolId.slice(0, 8)}`, unsigned: built.unsigned, net, spends: [poolBox], unvalued: [ids.lpId] });
     },
   },
   {
@@ -1377,9 +1426,9 @@ export const ACTION_TOOLS: readonly ActionTool[] = [
       await ownPosition(ctx, positionId);
       if (args.ergopay === true) return viaErgoPay(ctx, "build_v3_collect", { positionId });
       const built = await ctx.remote.call("build_v3_collect", { positionId, ...wallet(ctx.config), minerFee: Number(ORDER_MINER_FEE) });
-      ownPositionBox(ctx, built?.unsigned, positionId);
+      const { boxId } = ownPositionBox(ctx, built?.unsigned, positionId);
       const net = flows(ctx, built.unsigned, clChangeRule(positionId, ORDER_MINER_FEE), "the fee collection");
-      return finish(ctx, { kind: "pool", summary: `collect the fees of V3 position ${positionId.slice(0, 8)}`, unsigned: built.unsigned, net });
+      return finish(ctx, { kind: "pool", summary: `collect the fees of V3 position ${positionId.slice(0, 8)}`, unsigned: built.unsigned, net, spends: [boxId] });
     },
   },
   {
@@ -1402,11 +1451,11 @@ export const ACTION_TOOLS: readonly ActionTool[] = [
       const request: Args = { positionId, [given[0]]: change.action === "remove" ? change.percent : change.amount.toString() };
       if (args.ergopay === true) return viaErgoPay(ctx, "build_v3_adjust", request);
       const built = await ctx.remote.call("build_v3_adjust", { ...request, ...wallet(ctx.config), minerFee: Number(ORDER_MINER_FEE) });
-      const read = ownPositionBox(ctx, built?.unsigned, positionId);
+      const { read, boxId } = ownPositionBox(ctx, built?.unsigned, positionId);
       const next = adjustedReserves(read, change);
       const net = flows(ctx, built.unsigned, clChangeRule(positionId, ORDER_MINER_FEE, next), "the change");
       const what = change.action === "remove" ? `remove ${change.percent} % of` : `add ${change.amount} of side ${change.side} to`;
-      return finish(ctx, { kind: "pool", summary: `${what} V3 position ${positionId.slice(0, 8)}`, unsigned: built.unsigned, net, extra: { newReserves: { x: next.x.toString(), y: next.y.toString() } } });
+      return finish(ctx, { kind: "pool", summary: `${what} V3 position ${positionId.slice(0, 8)}`, unsigned: built.unsigned, net, spends: [boxId], extra: { newReserves: { x: next.x.toString(), y: next.y.toString() } } });
     },
   },
   {
@@ -1421,10 +1470,10 @@ export const ACTION_TOOLS: readonly ActionTool[] = [
       await ownPosition(ctx, positionId);
       if (args.ergopay === true) return viaErgoPay(ctx, "build_v3_close", { positionId });
       const built = await ctx.remote.call("build_v3_close", { positionId, ...wallet(ctx.config), minerFee: Number(ORDER_MINER_FEE) });
-      ownPositionBox(ctx, built?.unsigned, positionId);
+      const { boxId } = ownPositionBox(ctx, built?.unsigned, positionId);
       const net = flows(ctx, built.unsigned, clWithdrawRule(positionId, ORDER_MINER_FEE), "the close");
       // The key leaves to be burnt: it has no market price, everything it stood for comes back.
-      return finish(ctx, { kind: "pool", summary: `close V3 position ${positionId.slice(0, 8)}`, unsigned: built.unsigned, net, unvalued: [positionId] });
+      return finish(ctx, { kind: "pool", summary: `close V3 position ${positionId.slice(0, 8)}`, unsigned: built.unsigned, net, spends: [boxId], unvalued: [positionId] });
     },
   },
 ];
@@ -1449,14 +1498,35 @@ async function ownPosition(ctx: ActionContext, positionId: string): Promise<{ xI
  * The position box the transaction spends (not a wallet box: the wallet's key box also holds the key
  * first), read as the contract reads it (shared/sign-check-ops.ts clBox); its tokens must be on the allowlist.
  */
-function ownPositionBox(ctx: ActionContext, unsigned: unknown, positionId: string): ClBox {
+function ownPositionBox(ctx: ActionContext, unsigned: unknown, positionId: string): { read: ClBox; boxId: string } {
   const own = new Set(ownTrees(ctx.config));
   const inputs = (unsigned as { inputs?: Box[] } | null)?.inputs;
   const box = (Array.isArray(inputs) ? inputs : []).find((input) => input && !own.has(input.ergoTree) && input.assets?.[0]?.tokenId === positionId);
   const read = box ? clBox(box as TxBox) : null;
   if (!read) throw new PolicyRefusal("nothing was signed: the transaction does not spend this position");
   allowTokens(ctx, read.xId, read.yId);
-  return read;
+  return { read, boxId: String((box as Box).boxId) };
+}
+
+/**
+ * The Full range pool box the transaction spends, by id: under the pinned pool contract, with the very pair
+ * and LP token the catalogue named. The LP token of a withdrawal leaves without a price, so it may not be a
+ * token of the owner's list: anyone can open a box whose LP slot holds a real token.
+ */
+function ownPoolBox(ctx: ActionContext, unsigned: unknown, ids: { poolId: string; xId: string; yId: string; lpId: string }): string {
+  if (ctx.config.tokens.has(ids.lpId) || ids.lpId === ERG_ID || ids.lpId === ids.xId || ids.lpId === ids.yId) throw new PolicyRefusal(`nothing was signed: the catalogue names token ${ids.lpId.slice(0, 8)}... as this pool's LP token, and it is a token of the owner's allowlist`);
+  const own = new Set(ownTrees(ctx.config));
+  const inputs = (unsigned as { inputs?: Box[] } | null)?.inputs;
+  const found = (Array.isArray(inputs) ? inputs : []).filter((input) => input && !own.has(input.ergoTree) && input.assets?.[0]?.tokenId === ids.poolId);
+  const pool = found.length === 1 ? poolRead(found[0] as TxBox) : null;
+  if (!pool) throw new PolicyRefusal("nothing was signed: the transaction does not spend this pool's box under the pinned Full range contract");
+  if (pool.xId !== ids.xId || pool.yId !== ids.yId || pool.lpId !== ids.lpId) throw new PolicyRefusal("nothing was signed: the pool's own box holds another pair or LP token than the catalogue names");
+  return String(found[0].boxId);
+}
+
+/** The boxes and the least value of a swap's route, for the checks every signature passes (Checked). */
+function venuesOf(price: PriceCheck, buy: string): Pick<Checked, "spends" | "unnamed" | "atLeast"> {
+  return { spends: price.boxes, unnamed: price.unnamed, ...(buy === ERG_ID && price.outRaw != null ? { atLeast: price.outRaw } : {}) };
 }
 
 /**
@@ -1476,6 +1546,18 @@ function adjustedReserves(read: ClBox, change: { action: "remove"; percent: numb
   const add = addAmounts(r, change.side, change.amount);
   if (!add) throw new PolicyRefusal("nothing was signed: this position is out of its range (one side is empty) and takes no add; open a new one with v3_position");
   return { x: r.x + add.dx, y: r.y + add.dy };
+}
+
+/**
+ * The range a planned position really has, computed here from its reserves and virtual reserves
+ * (position-math.ts humanRange) and held to the prices asked for: within 1 % (the plan rounds to raw units).
+ */
+function rangeAsAsked(shown: Reserves, range: Args, decimalsX: number, decimalsY: number): void {
+  const asked = { lo: Number(range.priceLower), hi: Number(range.priceUpper) };
+  if (!(asked.lo > 0) || !(asked.hi > asked.lo) || !Number.isFinite(asked.hi)) throw new PolicyRefusal("priceLower and priceUpper must be positive decimals, priceUpper the higher one, as text");
+  const real = shown.x + shown.vx > 0n && shown.y + shown.vy > 0n ? humanRange(shown, 10 ** (decimalsX - decimalsY)) : null;
+  const near = (a: number, b: number) => Math.abs(a / b - 1) <= 0.01;
+  if (!real || !near(real.lo, asked.lo) || !near(real.hi, asked.hi)) throw new PolicyRefusal(`nothing was signed: the planned position works from ${real ? `${Number(real.lo.toPrecision(6))} to ${Number(real.hi.toPrecision(6))}` : "no readable range"}, not from ${String(range.priceLower)} to ${String(range.priceUpper)}`);
 }
 
 /** A Full range pool's assets from the catalogue; both sides must be on the owner's allowlist. */

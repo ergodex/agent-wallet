@@ -627,7 +627,8 @@ test("v3_position: the position is the plan, and the plan is the amount that was
   const f = ops("cl-create");
   const shown = f.args.shown as Record<string, string>;
   const plan = { tokenX: shown.tokenX, tokenY: shown.tokenY, x: shown.x, y: shown.y, vx: shown.vx, vy: shown.vy, feePpm: Number(shown.feePpm), priceCurrent: "1431.27" };
-  const args = { tokenX: "ERG", tokenY: CRUX, priceLower: "1000", priceUpper: "2000", amountX: shown.x, feePpm: Number(shown.feePpm) };
+  // The range this build has: 900 to 1200 CRUX for 1 ERG.
+  const args = { tokenX: "ERG", tokenY: CRUX, priceLower: "900", priceUpper: "1200", amountX: shown.x, feePpm: Number(shown.feePpm) };
   const answers = { get_v3_position_quote: plan, get_quote: ONE_ERG, build_v3_position: { unsigned: f.unsigned, positionId: f.unsigned.inputs[0].boxId } };
   const made = context({}, answers);
   const answer = await run(made.ctx, "v3_position", args);
@@ -644,6 +645,10 @@ test("v3_position: the position is the plan, and the plan is the amount that was
   const other = context({}, { ...answers, get_v3_position_quote: { ...plan, vy: String(BigInt(shown.vy) + 1n) } });
   assert.match((await run(other.ctx, "v3_position", args)).text, /does not match the position/);
   assert.match((await run(made.ctx, "v3_position", { ...args, amountY: "5" })).text, /exactly one of amountX and amountY/);
+  // Another range than the one asked for: nothing is built.
+  const elsewhere = context({}, answers);
+  assert.match((await run(elsewhere.ctx, "v3_position", { ...args, priceLower: "1000", priceUpper: "2000" })).text, /the planned position works from 900 to 1200, not from 1000 to 2000/);
+  assert.equal(elsewhere.calls.remote.some((call) => call.name === "build_v3_position"), false);
 });
 
 /* ---------------- a V3 position after it is opened: real builds of 2026-11-11 ---------------- */

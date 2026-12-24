@@ -99,8 +99,9 @@ export function startHttp(ctx: ActionContext, options: HttpOptions): Promise<Ser
       // DNS rebinding: a browser page may not reach this through a name that points at 127.0.0.1.
       const origin = req.headers.origin;
       if (origin && !(options.origins ?? []).includes(origin)) return send(res, 403, { error: "origin not allowed" });
-      if (window.failures >= HTTP_LIMITS.failuresPerMinute) return send(res, 429, { error: "too many failed authorizations; retry later" }, { "retry-after": "60" });
+      // The token first: someone else's wrong ones must not lock the owner's agent out.
       if (!bearerMatches(req.headers.authorization, options.token)) {
+        if (window.failures >= HTTP_LIMITS.failuresPerMinute) return send(res, 429, { error: "too many failed authorizations; retry later" }, { "retry-after": "60" });
         window.failures += 1;
         return send(res, 401, { error: "unauthorized" }, { "www-authenticate": 'Bearer realm="ergodex-agent-wallet"' });
       }
@@ -119,6 +120,8 @@ export function startHttp(ctx: ActionContext, options: HttpOptions): Promise<Ser
       if (Array.isArray(message)) return send(res, 400, { jsonrpc: "2.0", id: null, error: { code: -32600, message: "one JSON-RPC message per request" } });
       let answer: unknown = null;
       const work = queue.then(async () => {
+        // A call that waited in the queue while its client went away is not run: the client tries again, and one trade would be two.
+        if (res.destroyed) return;
         answer = await handleMessage(ctx, message).catch((error: unknown) => ({ jsonrpc: "2.0", id: (message as { id?: unknown })?.id ?? null, error: { code: -32603, message: ctx.redact ? errorText(ctx, error, "internal error") : "internal error" } }));
       });
       queue = work.catch(() => undefined);

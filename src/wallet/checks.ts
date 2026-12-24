@@ -74,6 +74,12 @@ export interface QuoteLeg {
 export interface PriceCheck {
   /** One line per leg: what was compared, for the answer. */
   legs: { venueId: string; poolId: string | null; checked: boolean; quotedOutRaw: string; poolOutRaw: string | null; deviationBps: number | null }[];
+  /** The venue boxes the legs trade against, by box id: the only boxes a swap may spend beside the wallet's own. */
+  boxes: string[];
+  /** Legs on an unchecked venue that name no box of the transaction (the owner allowed such venues): how many. */
+  unnamed: number;
+  /** What the legs pay together by the boxes themselves (an unchecked leg: its quote); null when a leg names no amount. */
+  outRaw: bigint | null;
 }
 
 /** Output of a constant-product pool for `amountIn`, the pool's own fee in (feeNum / feeDenom of the input kept). */
@@ -100,7 +106,7 @@ const PRICED_VENUES = new Set(["amm-v2", "cp-v1", "lithos-v1", "cl-v1", "sigmaus
  * The CL/CP config box's NFT (crux-boxes cl-deployments.toml, the network the pinned V3 shell belongs
  * to): the V3 validator reads the protocol fee from the data input that holds it, and so does this check.
  */
-const CL_CONFIG_NFT = CP_NETWORKS["mainnet-staging"];
+export const CL_CONFIG_NFT = CP_NETWORKS["mainnet-staging"];
 
 const nodeBox = (box: TxBox): NodeBox => ({
   boxId: String(box.boxId),
@@ -124,8 +130,16 @@ function orNull<T>(work: () => T): T | null {
   }
 }
 
+/** A box as a Full range (cp-v1) pool of the pinned contract: its pair and LP token; null for any other box. */
+export function fullRangePool(box: TxBox): { poolId: string; xId: string; yId: string; lpId: string } | null {
+  const pool = orNull(() => decodePool(nodeBox(box)));
+  return pool && pool.venueId === "cp-v1" ? { poolId: pool.poolId, xId: pool.xId, yId: pool.yId, lpId: pool.lpId } : null;
+}
+
 /** What one leg's venue box pays for `amountIn`, and how a refusal names it. */
 interface VenueRead {
+  /** The venue box itself. */
+  boxId: string;
   where: string;
   /** What the spent box is: pool, position, bank, order. */
   noun: string;
@@ -157,7 +171,7 @@ function venueOut(venueId: string, poolId: string, amountIn: bigint, sell: strin
     if (sell === pool.xId && buy === pool.yId) out = constantProductOut(pool.xRaw, pool.yRaw, amountIn, pool.feeNum, pool.feeDenom);
     else if (sell === pool.yId && buy === pool.xId) out = constantProductOut(pool.yRaw, pool.xRaw, amountIn, pool.feeNum, pool.feeDenom);
     else throw new CheckRefusal(`pool ${short(poolId)} ${trades()}`);
-    return { where: `pool ${short(poolId)}`, noun: "pool", out };
+    return { boxId: String(box.boxId), where: `pool ${short(poolId)}`, noun: "pool", out };
   }
   if (venueId === "lithos-v1") {
     const where = `Lithos pool ${short(poolId)}`;
@@ -169,7 +183,7 @@ function venueOut(venueId: string, poolId: string, amountIn: bigint, sell: strin
     const xIn = sell === pool.xId && buy === pool.yId;
     if (!xIn && !(sell === pool.yId && buy === pool.xId)) throw new CheckRefusal(`${where} ${trades()}`);
     const { out } = lithosSwapOut(xIn ? pool.xRaw : pool.yRaw, xIn ? pool.yRaw : pool.xRaw, amountIn, pool.feeNum, xIn ? pool.lithos.ergFeeNum : pool.lithos.tokenFeeNum, pool.kind === "n2n");
-    return { where, noun: "pool", out };
+    return { boxId: String(box.boxId), where, noun: "pool", out };
   }
   if (venueId === "cl-v1") {
     const where = `V3 position ${short(poolId)}`;
@@ -184,7 +198,7 @@ function venueOut(venueId: string, poolId: string, amountIn: bigint, sell: strin
     if (!config) throw new CheckRefusal(`the transaction does not read the V3 config box (its protocol fee) that ${where} trades by`);
     const direction = sell === position.xId && buy === position.yId ? "x-for-y" : sell === position.yId && buy === position.xId ? "y-for-x" : null;
     if (!direction) throw new CheckRefusal(`${where} ${trades()}`);
-    return { where, noun: "position", out: quoteForBudget(position, direction, amountIn, config)?.quote.amountOut ?? 0n };
+    return { boxId: String(box.boxId), where, noun: "position", out: quoteForBudget(position, direction, amountIn, config)?.quote.amountOut ?? 0n };
   }
   if (venueId === "sigmausd") {
     const where = "the SigmaUSD bank";
@@ -197,7 +211,7 @@ function venueOut(venueId: string, poolId: string, amountIn: bigint, sell: strin
     if (!oracle) throw new CheckRefusal(`the transaction does not read the oracle box ${where} prices by`);
     const action = sigmaUsdRouteAction(bank, sell, buy);
     if (!action) throw new CheckRefusal(`${where} ${trades()}`);
-    return { where, noun: "bank", out: exactInputQuote({ bank, oracle }, action, amountIn)?.output ?? 0n };
+    return { boxId: String(box.boxId), where, noun: "bank", out: exactInputQuote({ bank, oracle }, action, amountIn)?.output ?? 0n };
   }
   if (venueId === "machina-v1") {
     // A Machina leg names the order by its box id: an order has no NFT.
@@ -209,7 +223,7 @@ function venueOut(venueId: string, poolId: string, amountIn: bigint, sell: strin
     const side = machinaSide(sell, order.tokenId);
     if (!side || buy !== (side === "buy" ? order.tokenId : ERG_ID)) throw new CheckRefusal(`${where} ${trades()}`);
     const leg = quoteMachinaRoute({ venueId, sourceId: order.boxId, state: { box: nodeBox(box), order, height: 0 } }, { assetInId: sell, assetOutId: buy, amountInRaw: amountIn, slippageBps: 0, quotedAt: 0 });
-    return { where, noun: "order", out: leg?.amountOutRaw ?? 0n };
+    return { boxId: String(box.boxId), where, noun: "order", out: leg?.amountOutRaw ?? 0n };
   }
   throw new CheckRefusal(`no price check for ${venueId}`);
 }
@@ -232,6 +246,9 @@ export function checkSwapPrice(quote: { assetIn?: unknown; assetOut?: unknown; a
   let total = 0n;
   let counted = true;
   const rows: PriceCheck["legs"] = [];
+  const boxes = new Set<string>();
+  let unnamed = 0;
+  let paid: bigint | null = 0n;
   for (const leg of legs) {
     const venueId = String(leg.venueId ?? "");
     const poolId = typeof leg.poolId === "string" && /^[0-9a-f]{64}$/.test(leg.poolId) ? leg.poolId : null;
@@ -243,13 +260,20 @@ export function checkSwapPrice(quote: { assetIn?: unknown; assetOut?: unknown; a
       }
       if (readable) total += BigInt(String(leg.amountInRaw));
       else counted = false;
+      if (readable && paid != null) paid += BigInt(String(leg.amountOutRaw));
+      else paid = null;
+      const named = poolId ? inputs.filter((input) => input.boxId === poolId || input.assets?.some((asset) => asset.tokenId === poolId)) : [];
+      if (named.length === 1) boxes.add(String(named[0].boxId));
+      else unnamed += 1;
       rows.push({ venueId, poolId, checked: false, quotedOutRaw: readable ? String(leg.amountOutRaw) : "", poolOutRaw: null, deviationBps: null });
       continue;
     }
     const amountIn = raw(leg.amountInRaw, "leg input");
     const quoted = raw(leg.amountOutRaw, "leg output");
     total += amountIn;
-    const { where, noun, out: poolOut } = venueOut(venueId, poolId, amountIn, sell, buy, inputs, dataInputs);
+    const { boxId, where, noun, out: poolOut } = venueOut(venueId, poolId, amountIn, sell, buy, inputs, dataInputs);
+    boxes.add(boxId);
+    if (paid != null) paid += poolOut;
     if (poolOut <= 0n) throw new CheckRefusal(`${where} pays nothing for this amount`);
     const deviation = Number(((poolOut - quoted) * 10_000n) / poolOut);
     rows.push({ venueId, poolId, checked: true, quotedOutRaw: quoted.toString(), poolOutRaw: poolOut.toString(), deviationBps: deviation });
@@ -260,7 +284,51 @@ export function checkSwapPrice(quote: { assetIn?: unknown; assetOut?: unknown; a
     if (quoted > poolOut + 1n) throw new CheckRefusal(`the quote pays ${quoted} on ${where}, more than the ${noun} box the transaction spends pays (${poolOut}): the quote was made on another state of the ${noun}`);
   }
   if (counted && quote.amountInRaw != null && total !== raw(quote.amountInRaw, "input")) throw new CheckRefusal("the quote's legs do not add up to the amount sold");
-  return { legs: rows };
+  return { legs: rows, boxes: [...boxes], unnamed, outRaw: paid };
+}
+
+/**
+ * What the wallet itself receives against what the venue boxes pay (`check`): every leg can be priced
+ * right while the rest of a pool's output leaves the transaction to someone else. `got`: the bought asset
+ * that arrives in the wallet, fees added back. Under the boxes by more than `capBps` (one raw unit a leg
+ * forgiven) is refused.
+ */
+export function checkReceived(check: PriceCheck, got: bigint, capBps: number): void {
+  if (check.outRaw == null) return;
+  if (got * 10_000n + 10_000n * BigInt(check.legs.length) < check.outRaw * BigInt(10_000 - capBps)) {
+    throw new CheckRefusal(`the pools of this route pay ${check.outRaw}, the wallet would get ${got} of it: more than the owner's cap of ${capBps} bps goes elsewhere`);
+  }
+}
+
+/**
+ * The boxes a transaction may spend beside the wallet's own: exactly the ones its action names. A box
+ * that is not the wallet's can still open with the wallet's key (an order it placed), so an extra one in a
+ * build would be signed with the rest and its content could go anywhere, unseen in the wallet's flows.
+ * `unnamed`: legs on venues the owner lets go unchecked and that name no box; as many boxes are let
+ * through, none of which may carry one of the wallet's keys. Returns the reason, or null.
+ */
+export function foreignInputRefusal(unsigned: unknown, ownTrees: readonly string[], spends: readonly string[], unnamed = 0): string | null {
+  const inputs = (unsigned as TxLike | null)?.inputs;
+  if (!Array.isArray(inputs) || inputs.length === 0) return "it cannot be read";
+  const own = new Set(ownTrees);
+  const keys = ownTrees.map((tree) => /^0008cd(0[23][0-9a-f]{64})$/.exec(tree)?.[1]).filter((key): key is string => key != null);
+  const named = new Set(spends);
+  let room = unnamed;
+  for (const box of inputs) {
+    if (own.has(box.ergoTree)) continue;
+    const id = String(box.boxId ?? "");
+    const extra = `it spends box ${short(id)}, which is neither the wallet's nor a part of what was asked`;
+    if (named.has(id)) {
+      // Each box once, and never as a box this wallet's key could open (its own order named as a venue).
+      named.delete(id);
+    } else {
+      if (room <= 0) return extra;
+      room -= 1;
+    }
+    const content = [box.ergoTree, ...Object.values(box.additionalRegisters ?? {})].map((part) => String(part).toLowerCase());
+    if (keys.some((key) => content.some((part) => part.includes(key)))) return `it spends box ${short(id)}, an order or another box of this wallet that was not asked for`;
+  }
+  return null;
 }
 
 /**

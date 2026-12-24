@@ -135,8 +135,9 @@ you do this with an app that has a shell on your machine.
    hashes each input and data input again and refuses a transaction that describes a box falsely.
 4. **The wallet's net change is what was asked.** It gives at most the amount and the declared
    fees, gets at least the quoted minimum, and loses no other token. A swap's outputs may go only to
-   the wallet, the network fee, the pools of the route and the protocol fee receiver those pools
-   name.
+   the wallet, the network fee, the pools of the route and the receiver named by the protocol's own
+   config box. Beside the wallet's own boxes it spends exactly the boxes the action names: a
+   transaction that also spends one of your open orders, or any other box, is refused.
 5. **An order is the pinned contract.** A limit order, stop, smart order or DCA plan must stand
    under the known order contract with this wallet as owner and payout, the exact price, amount and
    expiry asked for, and only the known executors. A stop is read further: its stop price and take
@@ -147,12 +148,13 @@ you do this with an app that has a shell on your machine.
 6. **The price is recomputed.** For a swap, every leg of the route is priced again on the box the
    transaction itself spends, with that venue's own math (see [the price check](#the-price-check)). A
    quote further under that than your slippage cap is refused, and so is one that pays more than the
-   box can. A route through a venue it cannot price this way is refused unless you allowed it. For a
+   box can. What the pools pay must also arrive in this wallet. A route through a venue it cannot price this way is refused unless you allowed it. For a
    change to a V3 position it reads the position box the transaction spends and computes the new
-   amounts itself, with the same position math the ErgoDEX app uses.
+   amounts itself, with the same position math the ErgoDEX app uses. A new V3 position must work in the
+   price range that was asked for.
 7. **Your limits hold.** ERG per transaction, ERG per 24 hours, transactions per 24 hours, slippage,
    price impact, the DCA price cap. The day's count is written to disk before the signature, so a
-   crash counts against the day, never for it.
+   crash counts against the day, never for it. Two processes of one wallet share that count.
 8. **The limits are still the ones you sealed.** The policy file is checked against the seal in the
    keystore before each signature. A changed limit breaks the seal and nothing is signed.
 9. **The signed transaction is the checked one.** After signing, every input's proof is verified and
@@ -208,8 +210,10 @@ lifts the refusal by itself.
 - **A bad trade inside your limits.** The wallet cannot know what a token is worth. A thin pool, a
   pushed price or a poor decision by the model can lose money, up to your limits. Keep them small.
 - **A wrong price for a token it sells.** Limits are counted in ERG. When the wallet gives a token,
-  its value in ERG comes from the ErgoDEX endpoint's quote. The pool price check does not depend on
-  that quote, but the ERG count of a token sale does.
+  its value in ERG comes from the ErgoDEX endpoint's quote (a sale for ERG counts at least what its
+  pools pay). The pool price check does not depend on that quote, but the ERG count of a token sale
+  does: an endpoint that lies could route a token through a bad pool of its own and call it cheap. For
+  tokens the limits hold as far as the endpoint is honest, so keep small amounts of them here too.
 - **An unfair order price.** A swap's price is recomputed from the pool. An order is different:
   ErgoDEX's executor fills it later, and the wallet cannot know the price then. The guaranteed
   minimum of a smart order and the price cap of a DCA plan come from the endpoint's quote. A stop's

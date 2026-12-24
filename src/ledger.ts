@@ -1,9 +1,11 @@
 /**
  * What the agent has signed in the last 24 hours, kept in a file of the owner's machine so the daily
  * limits hold across restarts. A reservation is written BEFORE the signer is asked and removed only
- * when nothing was signed: a crash between the two counts against the day, never for it.
+ * when nothing was signed: a crash between the two counts against the day, never for it. Two processes on
+ * one wallet directory (serve-http and a stdio server) share the file: every change is made under a lock,
+ * and the day's limits are asked again there, right where the reservation is written.
  */
-import { appendFileSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { appendFileSync, closeSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 export interface LedgerEntry {
@@ -15,6 +17,9 @@ export interface LedgerEntry {
 }
 
 const DAY_MS = 24 * 3600_000;
+/** How long a change waits for another process's, and the age at which a lock left by a crash is taken over. */
+const LOCK = { waitMs: 5_000, staleMs: 10_000, stepMs: 20 } as const;
+const pause = (ms: number) => void Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 
 export class Ledger {
   private readonly file: string;
@@ -52,27 +57,63 @@ export class Ledger {
     renameSync(tmp, this.file);
   }
 
-  /** Counts a transaction about to be signed; returns the entry to settle or release. */
-  reserve(kind: string, erg: bigint): LedgerEntry {
-    const entry: LedgerEntry = { at: this.now(), kind, erg: erg.toString(), txId: null };
-    this.write([...this.day(), entry]);
-    return entry;
+  /** Runs `work` while no other process changes the file (each change takes a few milliseconds). */
+  private locked<T>(work: () => T): T {
+    const lock = `${this.file}.lock`;
+    const until = Date.now() + LOCK.waitMs;
+    for (;;) {
+      try {
+        closeSync(openSync(lock, "wx", 0o600));
+        break;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+      }
+      let age = 0;
+      try {
+        age = Date.now() - statSync(lock).mtimeMs;
+      } catch {}
+      if (age > LOCK.staleMs) rmSync(lock, { force: true });
+      else if (Date.now() > until) throw new Error("the ledger is held by another process; nothing was signed");
+      else pause(LOCK.stepMs);
+    }
+    try {
+      return work();
+    } finally {
+      rmSync(lock, { force: true });
+    }
+  }
+
+  /**
+   * Counts a transaction about to be signed; returns the entry to settle or release, or null when the day
+   * has no room for it any more (`limits`).
+   */
+  reserve(kind: string, erg: bigint): LedgerEntry;
+  reserve(kind: string, erg: bigint, limits: { maxErg: bigint; maxCount: number }): LedgerEntry | null;
+  reserve(kind: string, erg: bigint, limits?: { maxErg: bigint; maxCount: number }): LedgerEntry | null {
+    return this.locked(() => {
+      const rows = this.day();
+      const spent = rows.reduce((sum, row) => sum + BigInt(row.erg), 0n);
+      if (limits && (spent + erg > limits.maxErg || rows.length + 1 > limits.maxCount)) return null;
+      const entry: LedgerEntry = { at: this.now(), kind, erg: erg.toString(), txId: null };
+      this.write([...rows, entry]);
+      return entry;
+    });
   }
 
   settle(entry: LedgerEntry, txId: string): void {
-    this.write(this.day().map((row) => (row.at === entry.at && row.kind === entry.kind && row.txId === null ? { ...row, txId } : row)));
+    this.locked(() => this.write(this.day().map((row) => (row.at === entry.at && row.kind === entry.kind && row.txId === null ? { ...row, txId } : row))));
   }
 
   /** Nothing was signed: the reservation goes. */
   release(entry: LedgerEntry): void {
     let done = false;
-    this.write(this.day().filter((row) => {
+    this.locked(() => this.write(this.day().filter((row) => {
       if (!done && row.at === entry.at && row.kind === entry.kind && row.txId === null && row.erg === entry.erg) {
         done = true;
         return false;
       }
       return true;
-    }));
+    })));
   }
 }
 

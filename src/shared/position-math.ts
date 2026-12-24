@@ -24,6 +24,26 @@ export function isDrained(r: Reserves): boolean {
   return r.x === 0n || r.y === 0n;
 }
 
+/** Raw price and range of reserves x/y with the position's fixed virtual offsets. */
+export function rawRange(r: Reserves): { lo: number; price: number; hi: number } {
+  const X = Number(r.x + r.vx);
+  const Y = Number(r.y + r.vy);
+  const l2 = X * Y;
+  const vx = Number(r.vx);
+  const vy = Number(r.vy);
+  return {
+    lo: vy === 0 ? 0 : (vy * vy) / l2,
+    price: Y / X,
+    hi: vx === 0 ? Infinity : l2 / (vx * vx),
+  };
+}
+
+/** Human "Y per X" range; scale = 10^(decimalsX - decimalsY). */
+export function humanRange(r: Reserves, scale: number): { lo: number; price: number; hi: number } {
+  const raw = rawRange(r);
+  return { lo: raw.lo * scale, price: raw.price * scale, hi: raw.hi * scale };
+}
+
 function ceilDiv(a: bigint, b: bigint): bigint {
   return (a + b - 1n) / b;
 }

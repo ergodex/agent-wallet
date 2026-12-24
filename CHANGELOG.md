@@ -2,6 +2,30 @@
 
 Releases that change what the wallet checks before a signature say so under **Checks**.
 
+## 0.6.0 (2026-12-24)
+
+Stricter checks against an endpoint that builds something else than was asked. The hosted ErgoDEX
+endpoint does not build such transactions, but the wallet should not have to trust it: please update.
+
+- Another process of the same wallet (the server and a command at the terminal) now shares the 24 hour
+  count, held by a lock file beside `ledger.json`.
+- `serve-http`: a call whose client left while it waited in the queue is not run, so a retry cannot
+  trade twice. Wrong tokens no longer lock out a client with the right one.
+- `v3_position` is refused when the planned range is not the one asked for (within 1 %).
+
+**Checks**
+
+- Beside the wallet's own boxes a transaction spends exactly the boxes the action names. Before, a build
+  could also spend one of the wallet's own open orders, which the same key opens.
+- What the pools of a route pay must arrive in the wallet, less at most the slippage cap. A quote with a
+  minimum of nothing is refused, and `minOutRaw` of a swap is held here too, not only by the endpoint.
+- The protocol fee receiver is read only from the protocol's own config box, known by its NFT.
+- `pool_deposit` and `pool_redeem` read the pool box the transaction spends: the pinned pool contract,
+  the same pair and LP token as named. A token of your allowlist is never taken for an LP token.
+- A sale for ERG counts against the limits at least what its pools pay. A quote of zero is no value.
+- A stop may wait for a small number of confirmed blocks only, so it cannot be built never to fire, and a
+  smart order may stand for a day at most: its price is of now.
+
 ## 0.5.0 (2026-12-24)
 
 Buy and protect in one transaction.
