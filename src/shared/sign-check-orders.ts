@@ -76,6 +76,30 @@ export function priceRatio(text: string, givenDecimals: number, takenDecimals: n
   return { num, den };
 }
 
+/**
+ * A price an agent computed (1 / 0.035) as an order can hold it: at most nine significant digits and the
+ * 12 places priceRatio reads. An order keeps its price as two 64-bit numbers, and twelve digits of a price
+ * in a token with few decimals (ERG in SigUSD) do not fit them. Nine move it by less than one part in
+ * a hundred million. Left as it is when it is no such decimal, or when a very small price would lose more
+ * than one part in a million to the 12 places (the caller's own refusal names the limit).
+ */
+export function shortPrice(text: string): string {
+  const match = /^(\d{1,30})(?:\.(\d{1,60}))?$/.exec(text);
+  if (!match || match[2] == null) return text;
+  const digits = BigInt(match[1] + match[2]);
+  const length = digits.toString().length;
+  const drop = Math.max(0, match[2].length - 12, Math.min(match[2].length, length - 9));
+  if (digits === 0n || drop === 0) return text;
+  const cut = 10n ** BigInt(drop);
+  const kept = (digits + cut / 2n) / cut;
+  const moved = kept * cut > digits ? kept * cut - digits : digits - kept * cut;
+  if (kept === 0n || moved * 1_000_000n > digits) return text;
+  const places = match[2].length - drop;
+  const padded = kept.toString().padStart(places + 1, "0");
+  const frac = places ? padded.slice(-places).replace(/0+$/, "") : "";
+  return `${places ? padded.slice(0, -places) : padded}${frac ? `.${frac}` : ""}`;
+}
+
 /** The tree an order v3 of `ownerTree` (a wallet's P2PK tree) stands under: refund to it, cancel by its key. */
 export function v3OrderTree(ownerTree: string): string | null {
   if (!/^0008cd0[23][0-9a-f]{64}$/.test(ownerTree)) return null;
@@ -249,6 +273,29 @@ export function v3OrderRule(shown: V3OrderShown): RuleOf {
     if (!holds) return { reason: "another amount" };
 
     return { gives: [{ assetId: shown.givenId, amount: shown.givenRaw }], minerFee: shown.minerFee, ergExtra: shown.ergExtra };
+  };
+}
+
+/**
+ * The rule of a swap whose bought asset goes straight into a stop or OCO: one box under the
+ * owner's own order contract, read exactly as a stop placed on its own (`order`), and a wallet that gives
+ * the amount paid and the fees, nothing else. The pools' boxes are theirs: the amounts are the wallet's
+ * side and the order box, and the scripts of the inputs hold the rest.
+ */
+export function boughtOrderRule(shown: { order: V3OrderShown; paid: { assetId: string; amount: bigint }; swapErgExtra: bigint }): RuleOf {
+  return (tx, wallet) => {
+    const ownerTree = addressTree(shown.order.owner);
+    const tree = ownerTree ? v3OrderTree(ownerTree) : null;
+    if (!tree) return { reason: "the owner is not your wallet" };
+    if (shown.order.takenId !== shown.paid.assetId) return { reason: "another token" };
+    const outputs = tx.outputs.filter((box) => box.ergoTree === tree || box.ergoTree === MINER_FEE_TREE || wallet.isOwn(box));
+    const read = v3OrderRule(shown.order)({ ...tx, outputs }, wallet);
+    if ("reason" in read) return read;
+    return {
+      gives: [shown.paid],
+      minerFee: shown.order.minerFee,
+      ergExtra: shown.order.ergExtra + shown.swapErgExtra,
+    };
   };
 }
 

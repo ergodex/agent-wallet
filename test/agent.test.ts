@@ -1164,6 +1164,71 @@ test("stop_order: the stop is the price asked, the floor is the stop less the sl
   assert.match(await ocoRefusal({ ...RSN_OCO, market: { num: "61000", den: "2500000000" } }), /the stop is not below the market/);
 });
 
+/* ---------------- protected_buy: the swap and its stop in one transaction ---------------- */
+
+/** A live build of the endpoint (2 ERG into RSN with an OCO), its wallet replaced by the synthetic one. */
+const BUY: { args: Record<string, unknown>; built: any } = JSON.parse(readFileSync(fixturePath("protected-buy.json"), "utf8"));
+const BUY_OPEN = { ERGODEX_AGENT_MAX_SLIPPAGE_BPS: "500" };
+const protectedBuy = async (change: (built: any) => void = () => {}, more: Record<string, string> = {}, args: Record<string, unknown> = {}) => {
+  const built = structuredClone(BUY.built);
+  change(built);
+  const c = context({ ...BUY_OPEN, ...more }, { build_protected_buy: built });
+  return { ...(await run(c.ctx, "protected_buy", { ...BUY.args, ...args })), calls: c.calls };
+};
+
+test("protected_buy: a live build passes every check in dry run; the prices with endless decimals are rounded once, for the request and the check alike", async () => {
+  const ok = await protectedBuy();
+  assert.equal(ok.isError, false, ok.text);
+  assert.equal(ok.json.status, "dry-run");
+  assert.equal(ok.json.priceCheck[0].deviationBps, 0);
+  assert.equal(ok.json.preview.walletGets.length, 0, "what is bought stands in the order");
+  assert.deepEqual(ok.json.preview.walletGives.map((row: any) => row.asset), ["ERG"]);
+  assert.equal(ok.calls.signed.length, 0);
+  const asked = ok.calls.remote.find((call) => call.name === "build_protected_buy")?.args as Record<string, string>;
+  assert.ok(String(BUY.args.stop).length > 14 && asked.stop.replace(".", "").length <= 9, asked.stop);
+  assert.equal(asked.stopSlippageBps, 500);
+});
+
+test("protected_buy: a build that is not the one asked for is never signed", async () => {
+  const RSN_ID = String(BUY.args.buy);
+  const orderOf = (b: any) => b.unsigned.outputs.find((box: TxBox) => box.ergoTree.startsWith("10020e24"));
+  const changeOf = (b: any) => b.unsigned.outputs.find((box: TxBox) => box.ergoTree === WALLET_TREE);
+  const cases: [string, (b: any) => void, RegExp][] = [
+    ["the order is a stranger's", (b) => { orderOf(b).ergoTree = orderOf(b).ergoTree.split("5e".repeat(32)).join("6f".repeat(32)); }, /places no order/],
+    ["the payout goes elsewhere", (b) => { orderOf(b).additionalRegisters.R7 = orderOf(b).additionalRegisters.R7.replace("5e".repeat(32), "6f".repeat(32)); }, /payout goes to another address/],
+    ["no order at all", (b) => { b.unsigned.outputs = b.unsigned.outputs.filter((box: TxBox) => box !== orderOf(b)); }, /places no order/],
+    ["the order holds less than the swap buys", (b) => { orderOf(b).assets[1].amount = String(BigInt(orderOf(b).assets[1].amount) - 1n); }, /another amount/],
+    ["a stranger is paid out of the change", (b) => { changeOf(b).value = String(BigInt(changeOf(b).value) - 1_000_000_000n); b.unsigned.outputs.push({ value: "1000000000", ergoTree: `0008cd02${"6f".repeat(32)}`, creationHeight: 1, assets: [] }); }, /more ERG|neither the wallet nor a venue/],
+    ["the quote's output is under the pool's", (b) => { const out = "70000"; b.quote.amountOutRaw = out; b.quote.legs[0].amountOutRaw = out; b.protect.amountInRaw = out; orderOf(b).assets[1].amount = out; }, /over the owner's cap of 500 bps/],
+    ["the legs do not add up", (b) => { b.quote.legs[0].amountOutRaw = "1"; }, /do not add up/],
+    ["the stop is another price", (b) => { b.protect.stop.den = String(BigInt(b.protect.stop.den) + 1n); }, /stop of the quote is not the price asked/],
+    ["the floor is lower", (b) => { b.protect.floor = { num: "1", den: "1" }; }, /floor is not the stop less 500 bps/],
+    ["the take profit is dropped", (b) => { b.protect.tp = null; }, /not for this request/],
+    ["the stop is for another amount", (b) => { b.protect.amountInRaw = "1"; }, /not for this request/],
+    ["another token is bought", (b) => { b.quote.assetOut = SIGUSD; }, /quote is not for this request/],
+  ];
+  for (const [label, change, reason] of cases) {
+    const answer = await protectedBuy(change);
+    assert.equal(answer.isError, true, label);
+    assert.match(answer.text, reason, label);
+    assert.match(answer.text, /nothing was signed/, label);
+  }
+  assert.match((await protectedBuy(() => {}, {}, { minOutRaw: "99999999" })).text, /it now buys \d+, under your floor 99999999/);
+  assert.match((await protectedBuy(() => {}, {}, { stop: "50" })).text, /stop of the quote is not the price asked/);
+  assert.match((await protectedBuy(() => {}, {}, { buy: "ERG", sell: "ERG" })).text, /one side must be ERG/);
+  assert.equal(RSN_ID.length, 64);
+});
+
+test("protected_buy: needs the owner's word for swaps and for stops, and stays inside the limits", async () => {
+  for (const actions of ["swap", "stop"]) {
+    const answer = await protectedBuy(() => {}, { ERGODEX_AGENT_ACTIONS: actions });
+    assert.match(answer.text, /the owner does not allow this action/, actions);
+    assert.equal(answer.calls.remote.length, 0);
+  }
+  assert.match((await protectedBuy(() => {}, { ERGODEX_AGENT_MAX_ERG_PER_TX: "1" })).text, /the owner's limit is 1 ERG per transaction/);
+  assert.match((await protectedBuy(() => {}, { ERGODEX_AGENT_MAX_SLIPPAGE_BPS: "100" })).text, /a stop needs room of at least 200 bps/);
+});
+
 /* ---------------- No local path goes back to the model ---------------- */
 
 test("paths: an error that names a file of this machine reaches the model without the path", async () => {

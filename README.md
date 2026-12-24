@@ -364,6 +364,7 @@ Whoever holds the token can trade inside your limits. Treat it like a password.
 | `swap` | Market swap through Smart Route, one transaction |
 | `limit_order` | A limit order at a price or better |
 | `stop_order` | A stop, or an OCO with a take profit (needs a slippage cap of 200 bps or more) |
+| `protected_buy` | A market buy and its stop (or OCO) in one transaction; needs both action kinds, `swap` and `stop` |
 | `smart_order` | A large swap filled venue by venue with a guaranteed minimum |
 | `dca_plan` | An amount sold in equal parts on a schedule, or, with `conditions`, only while they hold (RSI, moving averages, price) |
 | `lithos_order` | A LithosDex V2 protected swap: filled in a Lithos block's batch, never under its minimum |

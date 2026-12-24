@@ -30,7 +30,7 @@ import { join } from "node:path";
 import { addressTree, boxIdOf, checkSignature, ERG_ID, orderSignErg, swapErgExtra, type TxBox } from "./shared/sign-check-model.ts";
 import { cancelRule, checkFlows, clBox, clChangeRule, clCreateRule, clWithdrawRule, cpCreateRule, cpDepositRule, cpMintRule, cpRedeemRule, lithosV2CancelRule, MINER_FEE_TREE, type ClBox, type RuleOf } from "./shared/sign-check-ops.ts";
 import { addAmounts, maxRemoveShare, removeAmounts, type Reserves } from "./shared/position-math.ts";
-import { LIMIT_EXECUTORS, limitExpiryBlocks, lithosV2OrderRule, OUR_EXECUTORS, priceRatio, v3OrderRule, type Ratio } from "./shared/sign-check-orders.ts";
+import { boughtOrderRule, LIMIT_EXECUTORS, limitExpiryBlocks, lithosV2OrderRule, OUR_EXECUTORS, priceRatio, shortPrice, v3OrderRule, v3OrderTree, type Ratio } from "./shared/sign-check-orders.ts";
 import { decodeLd2Order, LD2_CANCEL_EXTENSION, ld2CancelInfo, ld2KindOfTree, type Ld2Order } from "./shared/venues/lithos-v2-orders/orders.ts";
 import { LD2_DEFAULTS } from "./shared/venues/lithos-v2-orders/constants.ts";
 import { DCA3_FLOOR_INTERVAL_BLOCKS, graceBlocks } from "./shared/dca.ts";
@@ -465,6 +465,65 @@ const belowRatio = (a: Ratio, b: Ratio) => a.num * b.den < b.num * a.den;
 const STOP_SLIPPAGE_STEPS = [200, 500, 1_000, 2_000] as const;
 const STOP_SLIPPAGE_DEFAULT = 500;
 
+/** The stop the agent asked for, in the order's own terms (raw taken per raw given), with the owner's cap on its room. */
+interface AskedStop {
+  stop: Ratio;
+  tp: Ratio | null;
+  stopText: string;
+  tpText: string | null;
+  slippageBps: number;
+}
+
+function askedStop(ctx: ActionContext, args: Args, sell: string, buy: string, roomKey: string): AskedStop {
+  // The room under the stop is slippage like any other: the owner's cap bounds it, and it is always
+  // asked for by number (left out, the endpoint would take its own default of 500).
+  const cap = ctx.config.maxSlippageBps;
+  const askedBps = args[roomKey] != null && args[roomKey] !== "" ? wholeNumber(args, roomKey, null, 0, 5_000) : null;
+  if (askedBps != null && askedBps > cap) throw new PolicyRefusal(`slippage ${askedBps} bps is over the owner's cap of ${cap} bps`);
+  if (cap < STOP_SLIPPAGE_STEPS[0]) throw new PolicyRefusal(`a stop needs room of at least ${STOP_SLIPPAGE_STEPS[0]} bps under its stop price; the owner's slippage cap is ${cap} bps, so no stop is placed. Nothing was built: only the owner can raise the cap.`);
+  const slippageBps = askedBps ?? ([...STOP_SLIPPAGE_STEPS].reverse().find((bps) => bps <= cap && bps <= STOP_SLIPPAGE_DEFAULT) as number);
+  // The prices as the agent wrote them (TOKEN per ERG), in the order's own terms.
+  const tokenDecimals = ctx.config.tokens.get(sell === ERG_ID ? buy : sell) as number;
+  const price = (text: string, what: string): Ratio => {
+    const perErg = priceRatio(text, 9, tokenDecimals);
+    if (!perErg) throw new PolicyRefusal(`${what} must be a positive decimal with at most 12 places, as text`);
+    return sell === ERG_ID ? perErg : { num: perErg.den, den: perErg.num };
+  };
+  const stopText = priceText(args.stop);
+  const tpText = args.takeProfit ? priceText(args.takeProfit) : null;
+  return { stop: price(stopText, "stop"), tp: tpText ? price(tpText, "takeProfit") : null, stopText, tpText, slippageBps };
+}
+
+/** A price argument as text; one with more places than the order can take is rounded here, so what is asked is what is checked. */
+const priceText = (value: unknown): string => shortPrice(String(value ?? "").trim());
+
+/** The endpoint's quote of a stop held against what was asked: its stop, floor and take profit, or a refusal. */
+function readStop(quote: any, want: { sell: string; buy: string; amount: bigint; asked: AskedStop }): { stop: Ratio; floor: Ratio; tp: Ratio | null } {
+  const { asked } = want;
+  const ratio = (r: { num?: unknown; den?: unknown } | null | undefined) => {
+    if (!r || !/^[1-9]\d*$/.test(String(r.num)) || !/^[1-9]\d*$/.test(String(r.den))) throw new PolicyRefusal("nothing was signed: the stop's terms cannot be read");
+    return { num: BigInt(String(r.num)), den: BigInt(String(r.den)) };
+  };
+  if (!same(quote.assetIn, want.sell) || !same(quote.assetOut, want.buy) || !same(quote.amountInRaw, want.amount) || !Number.isInteger(quote.confirmBlocks) || quote.slippageBps !== asked.slippageBps) throw new PolicyRefusal("nothing was signed: the stop's quote is not for this request");
+  if (Boolean(asked.tp) !== Boolean(quote.tp)) throw new PolicyRefusal("nothing was signed: the stop's quote is not for this request");
+  const stop = ratio(quote.stop);
+  const floor = ratio(quote.floor);
+  const tp = quote.tp ? ratio(quote.tp) : null;
+  // The quote's own terms, read here before the order box is: the stop and the take profit are the
+  // prices asked, and the floor is the stop less exactly the room asked for (the endpoint's floorOf).
+  if (!sameRatio(stop, asked.stop)) throw new PolicyRefusal("nothing was signed: the stop of the quote is not the price asked");
+  if (tp && (!asked.tp || !sameRatio(tp, asked.tp))) throw new PolicyRefusal("nothing was signed: the take profit of the quote is not the price asked");
+  if (floor.num * stop.den * 10_000n !== stop.num * BigInt(10_000 - asked.slippageBps) * floor.den) throw new PolicyRefusal(`nothing was signed: the floor is not the stop less ${asked.slippageBps} bps`);
+  // floor < stop < market < take profit, each way round: a stop the market has crossed sells at once,
+  // down to its floor. The market is the endpoint's number (the quote's); the order box holds none.
+  const m = quote.market as { num?: unknown; den?: unknown } | null | undefined;
+  if (!m || !/^[1-9]\d*$/.test(String(m.num)) || !/^[1-9]\d*$/.test(String(m.den))) throw new PolicyRefusal("nothing was signed: the quote names no market price to compare the stop with");
+  const market = { num: BigInt(String(m.num)), den: BigInt(String(m.den)) };
+  if (!belowRatio(stop, market)) throw new PolicyRefusal("nothing was signed: the stop is not below the market in what the order gets for a unit sold, so it would trigger at once");
+  if (tp && !belowRatio(market, tp)) throw new PolicyRefusal("nothing was signed: the take profit is not above the market in what the order gets for a unit sold, so it would fill at once");
+  return { stop, floor, tp };
+}
+
 /**
  * The agent's own key places no limit order under the market: an order that sells for less than
  * Smart Route pays now (by more than the owner's slippage cap) is a gift any taker collects at once.
@@ -892,11 +951,11 @@ export const ACTION_TOOLS: readonly ActionTool[] = [
       const buy = assetId(args, "buy");
       allowTokens(ctx, sell, buy);
       const amount = rawAmount(args, "amount");
-      const priceText = String(args.price ?? "").trim();
-      const price = priceRatio(priceText, ctx.config.tokens.get(sell) as number, ctx.config.tokens.get(buy) as number);
+      const limitText = priceText(args.price);
+      const price = priceRatio(limitText, ctx.config.tokens.get(sell) as number, ctx.config.tokens.get(buy) as number);
       if (!price) throw new PolicyRefusal("price must be a positive decimal with at most 12 places, as text");
       const expiryBlocks = wholeNumber(args, "expiryBlocks", 0, 0, 3 * 262_800);
-      const request: Args = { sell, buy, amount: amount.toString(), price: priceText, expiryBlocks };
+      const request: Args = { sell, buy, amount: amount.toString(), price: limitText, expiryBlocks };
       if (args.ergopay === true) return viaErgoPay(ctx, "build_limit_order", request);
       preflightErg(ctx, sell, amount);
       if (ctx.config.signer === "key") await limitAgainstMarket(ctx, sell, buy, amount, price);
@@ -913,7 +972,7 @@ export const ACTION_TOOLS: readonly ActionTool[] = [
         minerFee: ORDER_MINER_FEE,
         ergExtra: orderSignErg(sell),
       }), "the order");
-      return finish(ctx, { kind: "limit", summary: `limit: sell ${amount} of ${sell.slice(0, 8)} for ${buy.slice(0, 8)} at ${priceText}`, unsigned: built.unsigned, net, extra: { orderId: built.orderId ?? null } });
+      return finish(ctx, { kind: "limit", summary: `limit: sell ${amount} of ${sell.slice(0, 8)} for ${buy.slice(0, 8)} at ${limitText}`, unsigned: built.unsigned, net, extra: { orderId: built.orderId ?? null } });
     },
   },
   {
@@ -1007,48 +1066,14 @@ export const ACTION_TOOLS: readonly ActionTool[] = [
       if ((sell === ERG_ID) === (buy === ERG_ID)) throw new PolicyRefusal("a stop is between ERG and a token: one side must be ERG");
       const amount = rawAmount(args, "amount");
       const expiryBlocks = wholeNumber(args, "expiryBlocks", 0, 0, 3 * 262_800);
-      // The room under the stop is slippage like any other: the owner's cap bounds it, and it is always
-      // asked for by number (left out, the endpoint would take its own default of 500).
-      const cap = ctx.config.maxSlippageBps;
-      const askedBps = args.slippageBps != null && args.slippageBps !== "" ? wholeNumber(args, "slippageBps", null, 0, 5_000) : null;
-      if (askedBps != null && askedBps > cap) throw new PolicyRefusal(`slippage ${askedBps} bps is over the owner's cap of ${cap} bps`);
-      if (cap < STOP_SLIPPAGE_STEPS[0]) throw new PolicyRefusal(`a stop needs room of at least ${STOP_SLIPPAGE_STEPS[0]} bps under its stop price; the owner's slippage cap is ${cap} bps, so no stop is placed. Nothing was built: only the owner can raise the cap.`);
-      const slippageBps = askedBps ?? ([...STOP_SLIPPAGE_STEPS].reverse().find((bps) => bps <= cap && bps <= STOP_SLIPPAGE_DEFAULT) as number);
-      // The prices as the agent wrote them (TOKEN per ERG), in the order's own terms: raw taken per raw given.
-      const tokenDecimals = ctx.config.tokens.get(sell === ERG_ID ? buy : sell) as number;
-      const askedPrice = (value: unknown, what: string): Ratio => {
-        const perErg = priceRatio(String(value ?? "").trim(), 9, tokenDecimals);
-        if (!perErg) throw new PolicyRefusal(`${what} must be a positive decimal with at most 12 places, as text`);
-        return sell === ERG_ID ? perErg : { num: perErg.den, den: perErg.num };
-      };
-      const askedStop = askedPrice(args.stop, "stop");
-      const askedTp = args.takeProfit ? askedPrice(args.takeProfit, "takeProfit") : null;
+      const asked = askedStop(ctx, args, sell, buy, "slippageBps");
+      const { slippageBps } = asked;
       preflightErg(ctx, sell, amount);
-      const request: Args = { sell, buy, amount: amount.toString(), stop: String(args.stop ?? "").trim(), expiryBlocks, slippageBps, ...(args.takeProfit ? { takeProfit: String(args.takeProfit).trim() } : {}) };
+      const request: Args = { sell, buy, amount: amount.toString(), stop: asked.stopText, expiryBlocks, slippageBps, ...(asked.tpText ? { takeProfit: asked.tpText } : {}) };
       if (args.ergopay === true) return viaErgoPay(ctx, "build_stop_order", request);
       const built = await ctx.remote.call("build_stop_order", { ...request, ...wallet(ctx.config), minerFee: Number(ORDER_MINER_FEE) });
       const quote = built?.quote ?? {};
-      const ratio = (r: { num?: unknown; den?: unknown } | null | undefined) => {
-        if (!r || !/^[1-9]\d*$/.test(String(r.num)) || !/^[1-9]\d*$/.test(String(r.den))) throw new PolicyRefusal("nothing was signed: the stop's terms cannot be read");
-        return { num: BigInt(String(r.num)), den: BigInt(String(r.den)) };
-      };
-      if (!same(quote.assetIn, sell) || !same(quote.assetOut, buy) || !same(quote.amountInRaw, amount) || !Number.isInteger(quote.confirmBlocks) || quote.slippageBps !== slippageBps) throw new PolicyRefusal("nothing was signed: the stop's quote is not for this request");
-      if (Boolean(args.takeProfit) !== Boolean(quote.tp)) throw new PolicyRefusal("nothing was signed: the stop's quote is not for this request");
-      const stop = ratio(quote.stop);
-      const floor = ratio(quote.floor);
-      const tp = quote.tp ? ratio(quote.tp) : null;
-      // The quote's own terms, read here before the order box is: the stop and the take profit are the
-      // prices asked, and the floor is the stop less exactly the room asked for (the endpoint's floorOf).
-      if (!sameRatio(stop, askedStop)) throw new PolicyRefusal("nothing was signed: the stop of the quote is not the price asked");
-      if (tp && (!askedTp || !sameRatio(tp, askedTp))) throw new PolicyRefusal("nothing was signed: the take profit of the quote is not the price asked");
-      if (floor.num * stop.den * 10_000n !== stop.num * BigInt(10_000 - slippageBps) * floor.den) throw new PolicyRefusal(`nothing was signed: the floor is not the stop less ${slippageBps} bps`);
-      // floor < stop < market < take profit, each way round: a stop the market has crossed sells at once,
-      // down to its floor. The market is the endpoint's number (the quote's); the order box holds none.
-      const m = quote.market as { num?: unknown; den?: unknown } | null | undefined;
-      if (!m || !/^[1-9]\d*$/.test(String(m.num)) || !/^[1-9]\d*$/.test(String(m.den))) throw new PolicyRefusal("nothing was signed: the quote names no market price to compare the stop with");
-      const market = { num: BigInt(String(m.num)), den: BigInt(String(m.den)) };
-      if (!belowRatio(stop, market)) throw new PolicyRefusal("nothing was signed: the stop is not below the market in what the order gets for a unit sold, so it would trigger at once");
-      if (tp && !belowRatio(market, tp)) throw new PolicyRefusal("nothing was signed: the take profit is not above the market in what the order gets for a unit sold, so it would fill at once");
+      const { stop, floor, tp } = readStop(quote, { sell, buy, amount, asked });
       const net = flows(ctx, built.unsigned, v3OrderRule({
         owner: ctx.config.address,
         givenId: sell,
@@ -1063,6 +1088,67 @@ export const ACTION_TOOLS: readonly ActionTool[] = [
         ergExtra: orderSignErg(sell),
       }), "the stop");
       return finish(ctx, { kind: "stop", summary: `stop: sell ${amount} of ${sell.slice(0, 8)} at ${quote.stopPrice}, floor ${quote.floorPrice}`, unsigned: built.unsigned, net, extra: { orderId: built.orderId ?? null, stopPrice: quote.stopPrice, floorPrice: quote.floorPrice, takeProfitPrice: quote.tpPrice ?? null, slippageBps } });
+    },
+  },
+  {
+    name: "protected_buy",
+    title: "Buy and protect in one transaction",
+    kind: "swap",
+    description: "A market buy whose bought asset goes straight into a stop (with `takeProfit`, an OCO) in the same transaction: one signature, all of it or nothing. Use it to buy when the owner also names a stop; for what the wallet already holds use stop_order. `sell` is what is paid (ERG for a token, or a stablecoin for ERG). The bought asset stands in the order, not in the wallet, until it sells or cancel_order returns it. Needs both action kinds, swap and stop, allowed by the owner. Checked here: every leg pays what its venue box pays, the order box is the pinned order contract of this wallet holding exactly what the swap buys, with the stop, take profit and floor asked and our executor alone, and the wallet gives the amount and the fees, nothing else.",
+    inputSchema: object({ sell: P.asset("The asset to pay with: ERG, or a stablecoin when buying ERG"), buy: P.asset("The asset to buy and protect (one side is ERG)"), amount: P.raw("Amount to pay"), stop: { type: "string", description: "Stop price as text, TOKEN per ERG (how many tokens 1 ERG buys): sell the bought token if it falls to 0.03 ERG is \"33.333333\". For a bought token it is above the market number; for bought ERG, below." }, takeProfit: { type: "string", description: "Optional take profit, TOKEN per ERG: makes it an OCO." }, stopSlippageBps: { type: "integer", description: "How far under the stop the sale may go (the order's floor): 200, 500, 1000 or 2000, within the owner's slippage cap. Default 500, or the largest of these the cap allows." }, minOutRaw: { type: "string", description: "Optional floor of the buy: refuse when it brings less (raw units of `buy`)." }, expiryBlocks: { type: "integer", description: "Blocks until the stop expires (720 a day); 0 or omitted: the longest." }, ergopay: P.ergopay }, ["sell", "buy", "amount", "stop"]),
+    run: async (args, ctx) => {
+      // Two actions in one transaction: the owner's word for both.
+      allowAction(ctx, "swap");
+      allowAction(ctx, "stop");
+      const sell = assetId(args, "sell");
+      const buy = assetId(args, "buy");
+      allowTokens(ctx, sell, buy);
+      if ((sell === ERG_ID) === (buy === ERG_ID)) throw new PolicyRefusal("a stop is between ERG and a token: one side must be ERG");
+      const amount = rawAmount(args, "amount");
+      const expiryBlocks = wholeNumber(args, "expiryBlocks", 0, 0, 3 * 262_800);
+      // The stop sells what the swap buys, for what the swap pays.
+      const asked = askedStop(ctx, args, buy, sell, "stopSlippageBps");
+      const least = args.minOutRaw != null && args.minOutRaw !== "" ? rawAmount(args, "minOutRaw") : null;
+      preflightErg(ctx, sell, amount);
+      const request: Args = { sell, buy, amount: amount.toString(), stop: asked.stopText, stopSlippageBps: asked.slippageBps, expiryBlocks, ...(asked.tpText ? { takeProfit: asked.tpText } : {}), ...(least != null ? { minOutRaw: least.toString() } : {}) };
+      if (args.ergopay === true) return viaErgoPay(ctx, "build_protected_buy", request);
+      const built = await ctx.remote.call("build_protected_buy", { ...request, ...wallet(ctx.config), minerFee: Number(SWAP_MINER_FEE) });
+      const quote = built?.quote ?? {};
+      const legs: { venueId?: unknown; amountInRaw?: unknown; amountOutRaw?: unknown; priceImpactBps?: unknown }[] = Array.isArray(quote.legs) ? quote.legs : [];
+      if (ctx.config.signer === "key") refuseUnreadable(ctx, built?.unsigned, legs);
+      if (!same(quote.assetIn, sell) || !same(quote.assetOut, buy) || !same(quote.amountInRaw, amount)) throw new PolicyRefusal("nothing was signed: the quote is not for this request");
+      if (legs.length === 0 || legs.length > 8) throw new PolicyRefusal("nothing was signed: the route cannot be read");
+      const out = digitsOf(quote.amountOutRaw, "output");
+      if (out <= 0n || legs.reduce((sum, leg) => sum + digitsOf(leg.amountInRaw, "legs"), 0n) !== amount || legs.reduce((sum, leg) => sum + digitsOf(leg.amountOutRaw, "legs"), 0n) !== out) throw new PolicyRefusal("nothing was signed: the route's parts do not add up to the quote");
+      if (least != null && out < least) throw new PolicyRefusal(`nothing was signed: the price moved, it now buys ${out}, under your floor ${least}`);
+      const impact = Math.max(0, ...legs.map((leg) => (typeof leg.priceImpactBps === "number" ? leg.priceImpactBps : 0)));
+      if (impact > ctx.config.maxPriceImpactBps) throw new PolicyRefusal(`price impact ${impact} bps is over the owner's cap of ${ctx.config.maxPriceImpactBps} bps: trade a smaller amount`);
+      const guard = built?.protect ?? {};
+      const { stop, floor, tp } = readStop(guard, { sell: buy, buy: sell, amount: out, asked });
+      const net = flows(ctx, built.unsigned, boughtOrderRule({
+        order: {
+          owner: ctx.config.address,
+          givenId: buy,
+          takenId: sell,
+          givenRaw: out,
+          price: floor,
+          priceRule: "exact",
+          expiryBlocks: limitExpiryBlocks(expiryBlocks),
+          executors: OUR_EXECUTORS,
+          protect: { stop, tp, confirmBlocks: guard.confirmBlocks },
+          minerFee: SWAP_MINER_FEE,
+          ergExtra: orderSignErg(buy),
+        },
+        paid: { assetId: sell, amount },
+        swapErgExtra: swapErgExtra(legs.map((leg) => String(leg.venueId)), false, buy),
+      }), "the protected buy");
+      // Besides the wallet and its order: the venues of the route and one network fee, nobody else.
+      const orderTree = v3OrderTree(addressTree(ctx.config.address) ?? "");
+      const stranger = swapOutputsRefusal(built.unsigned, new Set([...ownTrees(ctx.config), ...(orderTree ? [orderTree] : [])]), SWAP_MINER_FEE, legs.some((leg) => leg.venueId === "machina-v1"), ctx.config.pools);
+      if (stranger) throw new PolicyRefusal(`nothing was signed: ${stranger}`);
+      const spent = built.unsigned as { inputs?: Box[]; dataInputs?: Box[] };
+      const price = own(() => checkSwapPrice({ assetIn: sell, assetOut: buy, amountInRaw: quote.amountInRaw, legs: quote.legs }, spent.inputs as never, ctx.config.maxSlippageBps, ctx.config.uncheckedVenues, (Array.isArray(spent.dataInputs) ? spent.dataInputs : []) as never));
+      return finish(ctx, { kind: "swap", summary: `buy ${out} of ${buy.slice(0, 8)} for ${amount} of ${sell.slice(0, 8)}, protected: stop at ${guard.stopPrice}, floor ${guard.floorPrice}${tp ? `, take profit ${guard.tpPrice}` : ""}`, unsigned: built.unsigned, net, extra: { orderId: built.orderId ?? null, amountOutRaw: String(out), boughtStandsIn: "the order, not the wallet", stopPrice: guard.stopPrice, floorPrice: guard.floorPrice, takeProfitPrice: guard.tpPrice ?? null, stopSlippageBps: asked.slippageBps, priceImpactBps: impact, venues: legs.map((leg) => leg.venueId), priceCheck: price.legs } });
     },
   },
   {
@@ -1158,7 +1244,7 @@ export const ACTION_TOOLS: readonly ActionTool[] = [
       allowAction(ctx, LD2_ACTION.limit);
       const { sell, buy } = ld2Pair(ctx, args);
       const amount = rawAmount(args, "amount");
-      const price = String(args.price ?? "").trim();
+      const price = priceText(args.price);
       const ratio = priceRatio(price, ctx.config.tokens.get(sell) as number, ctx.config.tokens.get(buy) as number);
       if (!ratio) throw new PolicyRefusal("price must be a positive decimal with at most 12 places, as text");
       // What the whole amount buys at least at this price, as build_lithos_limit computes it (rounded up).

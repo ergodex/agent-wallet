@@ -2,6 +2,23 @@
 
 Releases that change what the wallet checks before a signature say so under **Checks**.
 
+## 0.5.0 (2026-12-24)
+
+Buy and protect in one transaction.
+
+- New action `protected_buy`: a market buy whose bought asset goes straight into a stop, or a stop with a
+  take profit (OCO). One signature, all of it or nothing. The bought asset stands in the order until it
+  sells or `cancel_order` returns it. It needs both action kinds, `swap` and `stop`: a policy without one of
+  them refuses it, and no policy has to be sealed again.
+- A price with an endless decimal (1 / 0.035) is rounded to nine significant digits, what an order can
+  hold, instead of being refused. The same rounded price is asked for and checked.
+
+**Checks**
+
+- Every leg of the buy pays what the venue box it spends pays; the order box is the pinned order contract
+  of this wallet, holds exactly what the swap buys, and carries the stop, take profit and floor asked
+  for, with the ErgoDEX executor alone; the wallet gives the amount and the fees, nothing else.
+
 ## 0.4.0 (2026-12-23)
 
 DCA plans by conditions.
