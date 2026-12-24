@@ -406,6 +406,31 @@ test("ergopay: off unless the owner allowed it; allowed, it hands back a link fo
 
 /* ---------------- the local server ---------------- */
 
+test("a read tool that asks for an address reads this wallet when none is named, and any other when one is (2026-12-24)", async () => {
+  const { ctx, calls } = context({}, { list_orders: { orders: [] }, get_quote: {} });
+  const address = { type: "string" };
+  const tools = [
+    { name: "list_orders", description: "Open orders.", inputSchema: { type: "object", properties: { address, addresses: { type: "array" } }, required: ["address"] } },
+    { name: "get_order_history", inputSchema: { type: "object", properties: { address, limit: {} }, required: ["address", "limit"] } },
+    { name: "get_quote", inputSchema: { type: "object", properties: { sell: {} }, required: ["sell"] } },
+  ];
+  const own = { ...ctx, remote: { ...ctx.remote, tools: async () => tools } };
+  const listed = new Map(((await listTools(own)) as { name: string; description?: string; inputSchema: Record<string, unknown> }[]).map((tool) => [tool.name, tool]));
+  assert.equal("required" in (listed.get("list_orders") as { inputSchema: object }).inputSchema, false);
+  assert.equal(listed.get("list_orders")?.description, "Open orders. Without `address` it reads this wallet.");
+  assert.deepEqual(listed.get("get_order_history")?.inputSchema.required, ["limit"]);
+  assert.deepEqual(listed.get("get_quote")?.inputSchema.required, ["sell"]);
+  await callTool(own, "list_orders", {});
+  await callTool(own, "list_orders", { address: "" });
+  await callTool(own, "list_orders", { address: OWNER });
+  await callTool(own, "get_quote", { sell: ERG_ID });
+  assert.deepEqual(calls.remote.map((call) => call.args), [{ address: ctx.config.address }, { address: ctx.config.address }, { address: OWNER }, { sell: ERG_ID }]);
+  // A wallet of several addresses reads them all, as its own actions do.
+  calls.remote.length = 0;
+  await callTool({ ...own, config: { ...ctx.config, addresses: [OWNER] } }, "list_orders", {});
+  assert.deepEqual(calls.remote[0].args, { address: ctx.config.address, addresses: [OWNER] });
+});
+
 test("the local server offers its own actions and the remote's read tools, never a remote build or the raw submit", async () => {
   const { ctx, calls } = context({}, { list_orders: { orders: [] } });
   const names = ((await listTools(ctx)) as { name: string }[]).map((tool) => tool.name);

@@ -37,6 +37,29 @@ export function passThrough(tool: RemoteTool): boolean {
 }
 
 /**
+ * A read tool that asks for the wallet's address takes this wallet's own when the call names none: the server has
+ * one wallet, and an agent should not have to repeat it (2026-12-24). Another address may still be read.
+ */
+const needsAddress = (tool: RemoteTool): string[] | null => {
+  const required = tool.inputSchema?.required;
+  return Array.isArray(required) && required.includes("address") ? required.filter((name) => name !== "address") : null;
+};
+
+function ownAddress(tool: RemoteTool): RemoteTool {
+  const required = needsAddress(tool);
+  if (!required) return tool;
+  const { required: _all, ...schema } = tool.inputSchema as Record<string, unknown>;
+  return { ...tool, description: `${tool.description ?? ""} Without \`address\` it reads this wallet.`.trim(), inputSchema: { ...schema, ...(required.length ? { required } : {}) } };
+}
+
+function withOwnAddress(ctx: ActionContext, tool: RemoteTool, args: Record<string, unknown>): Record<string, unknown> {
+  if (!needsAddress(tool) || (args.address != null && args.address !== "")) return args;
+  const properties = tool.inputSchema?.properties as Record<string, unknown> | undefined;
+  const others = ctx.config.addresses.length > 0 && args.addresses == null && properties != null && "addresses" in properties;
+  return { ...args, address: ctx.config.address, ...(others ? { addresses: ctx.config.addresses } : {}) };
+}
+
+/**
  * A text for the model without this machine's file paths: where the wallet, its password or its state
  * live is the owner's business, and an error of the file system names them. `known`: directories
  * taken out whatever they look like (spaces included); beyond them anything shaped like a local path
@@ -77,7 +100,7 @@ export async function listTools(ctx: ActionContext): Promise<unknown[]> {
     inputSchema: tool.inputSchema,
     annotations: { title: tool.title, readOnlyHint: tool.kind === "status" && !tool.writes, destructiveHint: tool.kind !== "status", openWorldHint: true },
   }));
-  return [...local, ...remote.filter((tool) => !ACTION_TOOLS.some((mine) => mine.name === tool.name))];
+  return [...local, ...remote.filter((tool) => !ACTION_TOOLS.some((mine) => mine.name === tool.name)).map(ownAddress)];
 }
 
 /** A tool's answer as MCP content. A refusal (the owner's limits, the check, the remote tool) is an answer with isError. */
@@ -90,7 +113,7 @@ export async function callTool(ctx: ActionContext, name: string, args: Record<st
     if (action) return answer(await (action.kind === "status" || !ctx.notify ? action.run(args, ctx) : told(ctx, action, args)));
     const remote = (await ctx.remote.tools()).find((tool) => tool.name === name);
     if (!remote || !passThrough(remote)) return answer(`unknown tool: ${name.slice(0, 60)}`, true);
-    return answer(await ctx.remote.call(name, args));
+    return answer(await ctx.remote.call(name, withOwnAddress(ctx, remote, args)));
   } catch (error) {
     // A refusal's own words, whole; any other error cut short. Neither names a file of this machine.
     if (error instanceof PolicyRefusal || error instanceof RemoteRefusal) return answer(errorText(ctx, error, "refused", 2_000), true);

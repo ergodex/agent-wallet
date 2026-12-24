@@ -2,6 +2,11 @@
 
 Releases that change what the wallet checks before a signature say so under **Checks**.
 
+## 0.6.2 (2026-12-24)
+
+- The read tools that ask for an address (`list_orders`, `get_order_history`, `get_portfolio_pnl`,
+  `get_balances`, the pool and V3 positions) read this wallet when the call names none.
+
 ## 0.6.1 (2026-12-24)
 
 - `wallet_balance`: while transactions wait in the mempool it answers `pendingTransactions` and
