@@ -16,6 +16,7 @@ import { assertSameTx, nodeSign, signRequest } from "../src/signer.ts";
 import { base58Encode, blake2b } from "../src/shared/hash.ts";
 import { boxBytesOf, boxIdOf, ERG_ID, type TxBox } from "../src/shared/sign-check-model.ts";
 import { collLongs } from "../src/shared/sign-check-ops.ts";
+import { atOrderFee } from "./fixtures/order-fee.ts";
 import { fixturePath } from "./paths.ts";
 
 interface Fixture {
@@ -33,6 +34,7 @@ const fixture = (label: string) => {
   const f = structuredClone(FIXTURES.find((item) => item.label === label) as Fixture);
   const box = f.unsigned.outputs[0];
   if (box.ergoTree.startsWith("10020e24")) (box.assets as { tokenId: string }[])[0].tokenId = f.unsigned.inputs[0].boxId as string;
+  if (/^(Limit|DCA|Stop|OCO)/.test(label)) f.unsigned = atOrderFee(f.unsigned, WALLET_TREE);
   return f;
 };
 
@@ -341,7 +343,7 @@ test("dca_plan: the plan's order is read against the request: schedule, cap, own
   assert.equal(answer.isError, false, answer.text);
   assert.equal(answer.json.status, "dry-run");
   assert.equal(answer.json.partRaw, "2000000000");
-  assert.deepEqual(ok.calls.remote[0].args, { sell: ERG_ID, buy: SIGUSD, amount: "10000000000", parts, intervalBlocks: interval, capBps: 2500, address: OWNER, minerFee: 2_000_000 });
+  assert.deepEqual(ok.calls.remote[0].args, { sell: ERG_ID, buy: SIGUSD, amount: "10000000000", parts, intervalBlocks: interval, capBps: 2500, address: OWNER, minerFee: 1_000_000 });
 
   // The whole plan counts against the per-transaction limit (default 5 ERG).
   assert.match((await run(context({}, { build_dca_plan: built() }).ctx, "dca_plan", args)).text, /10 ERG out of the wallet before fees; the owner's limit is 5 ERG per transaction/);
@@ -568,7 +570,11 @@ interface OpsFixture {
   unsigned: { inputs: TxBox[]; dataInputs?: TxBox[]; outputs: TxBox[] };
 }
 const OPS: OpsFixture[] = JSON.parse(readFileSync(fixturePath("ops-builds.json"), "utf8"));
-const ops = (name: string) => structuredClone(OPS.find((item) => item.name === name) as OpsFixture);
+const ops = (name: string) => {
+  const f = structuredClone(OPS.find((item) => item.name === name) as OpsFixture);
+  if (name.startsWith("cancel")) f.unsigned = atOrderFee(f.unsigned, WALLET_TREE);
+  return f;
+};
 const CRUX = "00b42b41cb438c41d0139aa8432eb5eeb70d5a02d3df891f880d5fe08670c365";
 /** What a token leaving the wallet is worth, for the limits: the fake remote prices every token at 1 ERG. */
 const ONE_ERG = { amountOutRaw: "1000000000" };
@@ -580,7 +586,10 @@ test("cancel_order: the order comes back whole to the wallet; a cancel that pays
   const answer = await run(made.ctx, "cancel_order", { boxId });
   assert.equal(answer.isError, false, answer.text);
   assert.equal(answer.json.status, "dry-run");
-  assert.deepEqual(made.calls.remote[0].args, { boxId, address: OWNER, minerFee: 2_000_000 });
+  assert.deepEqual(made.calls.remote[0].args, { boxId, address: OWNER, minerFee: 1_000_000 });
+  // A cancel that pays the miner more than was asked is not signed.
+  const dear = structuredClone(OPS.find((item) => item.name === "cancel-v3") as OpsFixture);
+  assert.match((await run(context({}, { build_cancel_order: { unsigned: dear.unsigned } }).ctx, "cancel_order", { boxId })).text, /does not match the cancel/);
   const stolen = ops("cancel-v3");
   (stolen.unsigned.outputs.find((box) => box.ergoTree === WALLET_TREE) as TxBox).ergoTree = `0008cd03${"77".repeat(32)}`;
   assert.match((await run(context({}, { build_cancel_order: { unsigned: stolen.unsigned } }).ctx, "cancel_order", { boxId })).text, /does not match the cancel/);

@@ -91,7 +91,10 @@ export interface ActionTool {
 type Args = Record<string, unknown>;
 const HEX64 = /^[0-9a-f]{64}$/;
 const SWAP_MINER_FEE = 2_000_000n;
-const ORDER_MINER_FEE = 2_000_000n;
+/** An order and a cancel: the minimum. An order waits for its executor anyway. */
+const ORDER_MINER_FEE = 1_000_000n;
+/** A V3 position's create, collect, change and close. */
+const POSITION_MINER_FEE = 2_000_000n;
 /**
  * The shortest interval a DCA plan can have at all (shared/dca.ts, the executor's floor). The
  * endpoint's own minimum for a new plan may be higher (an hour by default) and it refuses less.
@@ -1364,8 +1367,8 @@ export const ACTION_TOOLS: readonly ActionTool[] = [
       // The side that was named is the amount that was named; the other one is the plan's and is capped by the limits below.
       if (!same(plan?.tokenX, tokenX) || !same(plan?.tokenY, tokenY) || plan?.feePpm !== feePpm || (side === "x" ? shown.x : shown.y) !== named) throw new PolicyRefusal("nothing was signed: the position plan is not for this request");
       rangeAsAsked(shown, range, ctx.config.tokens.get(tokenX) as number, ctx.config.tokens.get(tokenY) as number);
-      const built = await ctx.remote.call("build_v3_position", { ...range, expect: { x: shown.x.toString(), y: shown.y.toString() }, ...wallet(ctx.config), minerFee: Number(ORDER_MINER_FEE) });
-      const net = flows(ctx, built.unsigned, clCreateRule(shown, ORDER_MINER_FEE), "the position");
+      const built = await ctx.remote.call("build_v3_position", { ...range, expect: { x: shown.x.toString(), y: shown.y.toString() }, ...wallet(ctx.config), minerFee: Number(POSITION_MINER_FEE) });
+      const net = flows(ctx, built.unsigned, clCreateRule(shown, POSITION_MINER_FEE), "the position");
       return finish(ctx, { kind: "pool", summary: `V3 position ${tokenX.slice(0, 8)}/${tokenY.slice(0, 8)}, range ${String(range.priceLower)} to ${String(range.priceUpper)}`, unsigned: built.unsigned, net, spends: [], extra: { positionId: built.positionId ?? null, priceCurrent: plan.priceCurrent ?? null, xRaw: shown.x.toString(), yRaw: shown.y.toString() } });
     },
   },
@@ -1426,9 +1429,9 @@ export const ACTION_TOOLS: readonly ActionTool[] = [
       const positionId = positionIdOf(args);
       await ownPosition(ctx, positionId);
       if (args.ergopay === true) return viaErgoPay(ctx, "build_v3_collect", { positionId });
-      const built = await ctx.remote.call("build_v3_collect", { positionId, ...wallet(ctx.config), minerFee: Number(ORDER_MINER_FEE) });
+      const built = await ctx.remote.call("build_v3_collect", { positionId, ...wallet(ctx.config), minerFee: Number(POSITION_MINER_FEE) });
       const { boxId } = ownPositionBox(ctx, built?.unsigned, positionId);
-      const net = flows(ctx, built.unsigned, clChangeRule(positionId, ORDER_MINER_FEE), "the fee collection");
+      const net = flows(ctx, built.unsigned, clChangeRule(positionId, POSITION_MINER_FEE), "the fee collection");
       return finish(ctx, { kind: "pool", summary: `collect the fees of V3 position ${positionId.slice(0, 8)}`, unsigned: built.unsigned, net, spends: [boxId] });
     },
   },
@@ -1451,10 +1454,10 @@ export const ACTION_TOOLS: readonly ActionTool[] = [
       if (change.action === "add" && change.side === "x" && row.xId === ERG_ID) preflightErg(ctx, ERG_ID, change.amount);
       const request: Args = { positionId, [given[0]]: change.action === "remove" ? change.percent : change.amount.toString() };
       if (args.ergopay === true) return viaErgoPay(ctx, "build_v3_adjust", request);
-      const built = await ctx.remote.call("build_v3_adjust", { ...request, ...wallet(ctx.config), minerFee: Number(ORDER_MINER_FEE) });
+      const built = await ctx.remote.call("build_v3_adjust", { ...request, ...wallet(ctx.config), minerFee: Number(POSITION_MINER_FEE) });
       const { read, boxId } = ownPositionBox(ctx, built?.unsigned, positionId);
       const next = adjustedReserves(read, change);
-      const net = flows(ctx, built.unsigned, clChangeRule(positionId, ORDER_MINER_FEE, next), "the change");
+      const net = flows(ctx, built.unsigned, clChangeRule(positionId, POSITION_MINER_FEE, next), "the change");
       const what = change.action === "remove" ? `remove ${change.percent} % of` : `add ${change.amount} of side ${change.side} to`;
       return finish(ctx, { kind: "pool", summary: `${what} V3 position ${positionId.slice(0, 8)}`, unsigned: built.unsigned, net, spends: [boxId], extra: { newReserves: { x: next.x.toString(), y: next.y.toString() } } });
     },
@@ -1470,9 +1473,9 @@ export const ACTION_TOOLS: readonly ActionTool[] = [
       const positionId = positionIdOf(args);
       await ownPosition(ctx, positionId);
       if (args.ergopay === true) return viaErgoPay(ctx, "build_v3_close", { positionId });
-      const built = await ctx.remote.call("build_v3_close", { positionId, ...wallet(ctx.config), minerFee: Number(ORDER_MINER_FEE) });
+      const built = await ctx.remote.call("build_v3_close", { positionId, ...wallet(ctx.config), minerFee: Number(POSITION_MINER_FEE) });
       const { boxId } = ownPositionBox(ctx, built?.unsigned, positionId);
-      const net = flows(ctx, built.unsigned, clWithdrawRule(positionId, ORDER_MINER_FEE), "the close");
+      const net = flows(ctx, built.unsigned, clWithdrawRule(positionId, POSITION_MINER_FEE), "the close");
       // The key leaves to be burnt: it has no market price, everything it stood for comes back.
       return finish(ctx, { kind: "pool", summary: `close V3 position ${positionId.slice(0, 8)}`, unsigned: built.unsigned, net, spends: [boxId], unvalued: [positionId] });
     },

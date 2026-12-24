@@ -2,6 +2,15 @@
 
 Releases that change what the wallet checks before a signature say so under **Checks**.
 
+## 0.6.3 (2026-12-24)
+
+- Limit, stop, DCA, smart and LithosDex orders and every cancel pay the network 0.001 ERG instead of
+  0.002 ERG. Swaps, protected buys and V3 positions keep 0.002 ERG.
+
+**Checks**
+
+- An order or a cancel that would pay the network more than that 0.001 ERG is not signed.
+
 ## 0.6.2 (2026-12-24)
 
 - The read tools that ask for an address (`list_orders`, `get_order_history`, `get_portfolio_pnl`,

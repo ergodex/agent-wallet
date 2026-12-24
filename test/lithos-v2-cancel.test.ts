@@ -19,7 +19,7 @@ import { MINER_FEE_TREE } from "../src/shared/sign-check-ops.ts";
 import { LD2_HUB_POOL_NFT, LD2_V1_HUB_POOL_NFT } from "../src/shared/venues/lithos-v2-orders/constants.ts";
 import { LD2_ORDER_TREE } from "../src/shared/venues/lithos-v2-orders/trees.ts";
 import { ld2CancelOutputs, ld2SwapBox } from "./fixtures/lithos-v2-api.ts";
-import { CANCELS, cancelAnswer, cancelOf, context, fakeRemote, fakeScan, HEADERS, LIT, MAINNET_ORDERS, NOW, OTHER_PK, OWNER, OWNER_PK, OWNER_TREE, REDUCED, run, SWAP, V2_HUB, type Calls } from "./fixtures/lithos-v2.ts";
+import { CANCELS, cancelAnswer, cancelOf, cancelToday, context, fakeRemote, fakeScan, HEADERS, LIT, MAINNET_ORDERS, NOW, OTHER_PK, OWNER, OWNER_PK, OWNER_TREE, REDUCED, run, SWAP, V2_HUB, type Calls } from "./fixtures/lithos-v2.ts";
 
 test("cancel_order on a V2 order: everything it holds comes back but the network fee and a chain's own exit fee; for each kind", async () => {
   for (const kind of CANCELS) {
@@ -31,7 +31,7 @@ test("cancel_order on a V2 order: everything it holds comes back but the network
     assert.equal(answer.json.action, "cancel");
     assert.equal(answer.json.venue, "lithos-v2");
     // Not the key signer: no reduced form is asked for.
-    assert.deepEqual(calls.remote[0].args, { boxId, venue: "lithos-v2", address: OWNER, minerFee: 2_000_000 });
+    assert.deepEqual(calls.remote[0].args, { boxId, venue: "lithos-v2", address: OWNER, minerFee: 1_000_000 });
   }
 });
 
@@ -66,11 +66,11 @@ test("cancel_order on a V2 order: refused when it pays a stranger, spends a box 
 test("cancel_order, the agent's key: the reduced form is asked for and must be the checked cancel, by the id the node gives it", async () => {
   for (const kind of CANCELS) {
     const boxId = cancelOf(kind).orderBox.boxId as string;
-    const { ctx, calls } = context({ build_cancel_order: cancelAnswer(kind, { reduced: REDUCED.cancels[kind].reduced, reducedTxId: REDUCED.cancels[kind].txId }) }, { key: true });
+    const { ctx, calls } = context({ build_cancel_order: cancelAnswer(kind, reducedToday(kind)) }, { key: true });
     const answer = await run(ctx, "cancel_order", { boxId, venue: "lithos-v2" });
     assert.equal(answer.isError, false, `${kind}: ${answer.text}`);
-    assert.equal(answer.json.reducedTxId, REDUCED.cancels[kind].txId);
-    assert.deepEqual(calls.remote[0].args, { boxId, venue: "lithos-v2", reduced: true, address: OWNER, minerFee: 2_000_000 });
+    assert.equal(answer.json.reducedTxId, reducedToday(kind).reducedTxId);
+    assert.deepEqual(calls.remote[0].args, { boxId, venue: "lithos-v2", reduced: true, address: OWNER, minerFee: 1_000_000 });
   }
   const refused = async (answer: Record<string, unknown>, boxId = SWAP.boxId) => {
     const { ctx, calls } = context({ build_cancel_order: answer }, { key: true });
@@ -81,11 +81,11 @@ test("cancel_order, the agent's key: the reduced form is asked for and must be t
   };
   assert.match(await refused(cancelAnswer("swap")), /nothing was signed: .*reduced/);
   // The reduced form of another cancel, bytes that are no transaction, and an id the bytes do not have.
-  assert.match(await refused(cancelAnswer("swap", { reduced: REDUCED.cancels.twap.reduced, reducedTxId: REDUCED.cancels.twap.txId })), /not the checked/);
-  assert.match(await refused(cancelAnswer("swap", { reduced: "AAEC", reducedTxId: REDUCED.cancels.swap.txId })), /reduced/);
-  assert.match(await refused(cancelAnswer("swap", { reduced: REDUCED.cancels.swap.reduced, reducedTxId: "ab".repeat(32) })), /not the checked|id/);
+  assert.match(await refused(cancelAnswer("swap", reducedToday("twap"))), /not the checked/);
+  assert.match(await refused(cancelAnswer("swap", { ...reducedToday("swap"), reduced: "AAEC" })), /reduced/);
+  assert.match(await refused(cancelAnswer("swap", { ...reducedToday("swap"), reducedTxId: "ab".repeat(32) })), /not the checked|id/);
   // The checked transaction is not the one reduced: its refund is dated a block earlier (the cancel rule does not read that).
-  const moved = cancelAnswer("swap", { reduced: REDUCED.cancels.swap.reduced, reducedTxId: REDUCED.cancels.swap.txId });
+  const moved = cancelAnswer("swap", reducedToday("swap"));
   moved.unsigned.outputs[0].creationHeight = Number(moved.unsigned.outputs[0].creationHeight) - 1;
   assert.match(await refused(moved), /not the checked/);
   // A reduced form that asks another key for an input: refused before any key is used.
@@ -95,12 +95,12 @@ test("cancel_order, the agent's key: the reduced form is asked for and must be t
 test("cancel_order auto: a V2 order found by the remote is built again for its reduced form when the key signs; other cancels ask as before", async () => {
   const boxId = SWAP.boxId;
   const answers = {
-    build_cancel_order: (args: Record<string, unknown>) => (args.reduced === true ? cancelAnswer("swap", { reduced: REDUCED.cancels.swap.reduced, reducedTxId: REDUCED.cancels.swap.txId }) : cancelAnswer("swap")),
+    build_cancel_order: (args: Record<string, unknown>) => (args.reduced === true ? cancelAnswer("swap", reducedToday("swap")) : cancelAnswer("swap")),
   };
   const { ctx, calls } = context(answers, { key: true });
   const answer = await run(ctx, "cancel_order", { boxId });
   assert.equal(answer.isError, false, answer.text);
-  assert.deepEqual(calls.remote.map((call) => call.args), [{ boxId, address: OWNER, minerFee: 2_000_000 }, { boxId, venue: "lithos-v2", reduced: true, address: OWNER, minerFee: 2_000_000 }]);
+  assert.deepEqual(calls.remote.map((call) => call.args), [{ boxId, address: OWNER, minerFee: 1_000_000 }, { boxId, venue: "lithos-v2", reduced: true, address: OWNER, minerFee: 1_000_000 }]);
   // venue lithos-v2 on a box that is not a V2 order is refused.
   const notV2 = context({ build_cancel_order: { ...cancelAnswer("swap"), unsigned: { ...cancelAnswer("swap").unsigned, inputs: [V2_HUB] } } });
   assert.match((await run(notV2.ctx, "cancel_order", { boxId: V2_HUB.boxId, venue: "lithos-v2" })).text, /not a LithosDex V2 order/);
@@ -142,14 +142,20 @@ function reducedFor(unsigned: { inputs: unknown[] }, pk: string, costs: number[]
   const message = bytesToSign(unsigned);
   return Buffer.concat([vlq(message.length), Buffer.from(message), ...costs.flatMap((cost) => [Buffer.from(`cd${pk}`, "hex"), vlq(cost)]), vlq(0)]);
 }
+/** What each input of the fixture's cancels costs, as the validator counted it. */
+const COSTS: Record<(typeof CANCELS)[number], number[]> = { swap: [90], twap: [104], limit: [104], chainHop0: [197], chainHop1: [208], chainHop1Funded: [208, 5] };
+/** The reduced form the API hands back beside `cancelAnswer(kind)`. */
+function reducedToday(kind: (typeof CANCELS)[number]): { reduced: string; reducedTxId: string } {
+  const unsigned = cancelToday(kind);
+  return { reduced: reducedFor(unsigned, OWNER_PK, COSTS[kind]).toString("base64url"), reducedTxId: nodeTxId(unsigned) };
+}
 
 test("reduced: the endpoint's bytes are the cancel it built, by the node's id; the stand-in above makes the same bytes", () => {
-  const costs: Record<string, number[]> = { swap: [90], twap: [104], limit: [104], chainHop0: [197], chainHop1: [208], chainHop1Funded: [208, 5] };
   for (const kind of CANCELS) {
     const { unsigned } = cancelOf(kind);
     const bytes = reducedOf(unsigned, REDUCED.cancels[kind].reduced, REDUCED.cancels[kind].txId);
     assert.equal(nodeTxId(unsigned), REDUCED.cancels[kind].txId, kind);
-    assert.deepEqual(Buffer.from(bytes), reducedFor(unsigned, OWNER_PK, costs[kind]), kind);
+    assert.deepEqual(Buffer.from(bytes), reducedFor(unsigned, OWNER_PK, COSTS[kind]), kind);
     // Base64 with the standard alphabet reads the same.
     assert.deepEqual(reducedOf(unsigned, Buffer.from(bytes).toString("base64")), bytes, kind);
   }
@@ -208,13 +214,13 @@ test("live with the agent's own key: a V2 cancel's reduced form is checked, sign
   const candidate = ld2SwapBox({ owner: pk, tokenIn: ERG_ID, tokenOut: LIT, maxDropBps: 200, lithosExecFeeErg: 22_000_000n, lithosExecFeeLit: 0n, expiryHeight: height + 720, venues: [LD2_HUB_POOL_NFT, LD2_V1_HUB_POOL_NFT], amountIn: 1_000_000_000n, minOut: 1n, publicExecFeeErg: 0n, fallbackHeight: 0 });
   const order: TxBox = { transactionId: randomBytes(32).toString("hex"), index: 0, value: String(candidate.value), ergoTree: candidate.ergoTree, creationHeight: height - 3, assets: [], additionalRegisters: candidate.additionalRegisters };
   order.boxId = boxIdOf(order) as string;
-  const { refund } = ld2CancelOutputs(order as never, pk, 2_000_000n);
+  const { refund } = ld2CancelOutputs(order as never, pk, 1_000_000n);
   const unsigned = {
     inputs: [{ ...order, extension: { 0: "0201" } }],
     dataInputs: [],
     outputs: [
       { value: String(refund.value), ergoTree: refund.ergoTree, creationHeight: height, assets: [], additionalRegisters: refund.additionalRegisters },
-      { value: "2000000", ergoTree: MINER_FEE_TREE, creationHeight: height, assets: [], additionalRegisters: {} },
+      { value: "1000000", ergoTree: MINER_FEE_TREE, creationHeight: height, assets: [], additionalRegisters: {} },
     ],
   };
   const txId = nodeTxId(unsigned);

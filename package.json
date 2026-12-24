@@ -1,6 +1,6 @@
 {
   "name": "ergodex-agent-wallet",
-  "version": "0.6.2",
+  "version": "0.6.3",
   "description": "A hot wallet for an AI agent on ErgoDEX (Ergo): an MCP server that builds trades through the hosted ErgoDEX tools, checks every transaction itself against the owner's limits, and signs with its own key. Dry run by default.",
   "license": "MIT",
   "author": "ErgoDEX",

@@ -22,14 +22,14 @@ test("lithos_order: a protected swap is the owner's swap action, checked against
   assert.equal(answer.isError, false, answer.text);
   assert.equal(answer.json.status, "dry-run");
   assert.equal(answer.json.action, "swap");
-  assert.deepEqual(calls.remote[0], { name: "build_lithos_order", args: { sell: ERG_ID, buy: LIT, amount: "10000000000", slippageBps: 50, expiryBlocks: 720, publicAfterBlocks: 0, address: OWNER, minerFee: 2_000_000 } });
+  assert.deepEqual(calls.remote[0], { name: "build_lithos_order", args: { sell: ERG_ID, buy: LIT, amount: "10000000000", slippageBps: 50, expiryBlocks: 720, publicAfterBlocks: 0, address: OWNER, minerFee: 1_000_000 } });
   // The market from the two hub boxes, read by id from ErgoScan and priced here.
   assert.deepEqual(calls.scan.sort(), [`box ${V1_HUB.boxId.slice(0, 8)}`, `box ${V2_HUB.boxId.slice(0, 8)}`].sort());
   assert.equal(answer.json.priceCheck.marketOutRaw, String(best(venueRows(ERG_ID, SWAP.amountIn))));
   assert.equal(answer.json.priceCheck.minOutRaw, String(SWAP.minOut));
   assert.deepEqual(answer.json.priceCheck.venues.map((v: { checked: boolean }) => v.checked), [true, true]);
   // What leaves the wallet: the order's whole ERG (amount, execution fee, payout box) and the network fee.
-  assert.equal(answer.json.valueErg, "10.025");
+  assert.equal(answer.json.valueErg, "10.024");
   assert.equal(answer.json.orderBoxId, boxIdOf({ ...placement("swap").unsigned.outputs[0], transactionId: nodeTxId(placement("swap").unsigned), index: 0 }));
   assert.equal(calls.signed.length, 0);
   // The hub boxes are the endpoint's own: each venue's output by this wallet's math is the quote's.
@@ -107,7 +107,7 @@ test("lithos_order: the owner's limits come first: slippage cap, tokens, the act
   assert.match((await before(SWAP_ASK, { ERGODEX_AGENT_ACTIONS: "limit,dca,cancel" })).text, /does not allow this action \(swap\)/);
   assert.match((await before(SWAP_ASK, { ERGODEX_AGENT_MAX_ERG_PER_TX: "8", ERGODEX_AGENT_MAX_ERG_PER_DAY: "100" })).text, /before fees; the owner's limit is 8 ERG per transaction/);
   // The amount fits, the order's fees and payout box do not.
-  assert.match((await before(SWAP_ASK, { ERGODEX_AGENT_MAX_ERG_PER_TX: "10.02", ERGODEX_AGENT_MAX_ERG_PER_DAY: "100" })).text, /take 10\.025 ERG out of the wallet; the owner's limit is 10\.02 ERG per transaction/);
+  assert.match((await before(SWAP_ASK, { ERGODEX_AGENT_MAX_ERG_PER_TX: "10.02", ERGODEX_AGENT_MAX_ERG_PER_DAY: "100" })).text, /take 10\.024 ERG out of the wallet; the owner's limit is 10\.02 ERG per transaction/);
 });
 
 /* ---------------- lithos_twap: the stream, the owner's dca ---------------- */
@@ -120,11 +120,11 @@ test("lithos_twap: the stream is the owner's dca action; chunks, interval, each 
   assert.equal(answer.isError, false, answer.text);
   assert.equal(answer.json.action, "dca");
   // The default expiry is the reference client's, asked for by number: max(720, chunks x max(interval, 6) x 5).
-  assert.deepEqual(calls.remote[0].args, { sell: ERG_ID, buy: LIT, amount: "24000000005", chunks: 24, intervalBlocks: 3, slippageBps: 50, expiryBlocks: 720, address: OWNER, minerFee: 2_000_000 });
+  assert.deepEqual(calls.remote[0].args, { sell: ERG_ID, buy: LIT, amount: "24000000005", chunks: 24, intervalBlocks: 3, slippageBps: 50, expiryBlocks: 720, address: OWNER, minerFee: 1_000_000 });
   assert.equal(answer.json.priceCheck.minOutRaw, String(TWAP.chunkMinOut));
   assert.equal(answer.json.priceCheck.marketOutRaw, String(best(venueRows(ERG_ID, TWAP.chunkIn))));
   // 24 chunks of 1 ERG, a 0.022 ERG fee and a 0.001 ERG payout box each, the last refund box, the network fee.
-  assert.equal(answer.json.valueErg, "24.555");
+  assert.equal(answer.json.valueErg, "24.554");
   const refused = async (edit: (tx: { outputs: TxBox[] }, view: ReturnType<typeof twapView>) => void, ask: Record<string, unknown> = TWAP_ASK, env: Record<string, string> = {}) => {
     const { unsigned } = placement("twap");
     const view = twapView();
@@ -160,7 +160,7 @@ test("lithos_limit_order: the partial limit is the owner's limit action; the pri
   const answer = await run(ctx, "lithos_limit_order", { ...LIMIT_ASK, price: "0.9" });
   assert.equal(answer.isError, false, answer.text);
   assert.equal(answer.json.action, "limit");
-  assert.deepEqual(calls.remote.find((call) => call.name === "build_lithos_limit")?.args, { sell: SIGUSD, buy: ERG_ID, amount: "100000", price: "0.9", maxFills: 10, intervalBlocks: 1, expiryBlocks: 21_600, address: OWNER, minerFee: 2_000_000 });
+  assert.deepEqual(calls.remote.find((call) => call.name === "build_lithos_limit")?.args, { sell: SIGUSD, buy: ERG_ID, amount: "100000", price: "0.9", maxFills: 10, intervalBlocks: 1, expiryBlocks: 21_600, address: OWNER, minerFee: 1_000_000 });
   assert.equal(calls.signed.length, 0);
   const refused = async (args: Record<string, unknown>, marketRaw = "600000000000", edit: (tx: { outputs: TxBox[] }) => void = () => undefined) => {
     const { unsigned } = placement("limit");

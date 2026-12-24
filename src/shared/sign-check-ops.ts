@@ -21,12 +21,6 @@ import { amountOf, boxIdOf, ERG_ID, holdings, type TxBox, type UnsignedTx } from
 /** The miner fee of a build that is asked for without one: the pool and V3 builders' default. */
 export const API_MINER_FEE = 1_100_000n;
 
-/** The miner fee of an order v3 and of its cancel. */
-export const ORDER_MINER_FEE = 2_000_000n;
-
-/** A cancel allows the fee its miner output holds, up to this. */
-export const CANCEL_MINER_FEE = ORDER_MINER_FEE;
-
 /** The standard miner-fee contract every Ergo transaction pays its fee to. */
 export const MINER_FEE_TREE =
   "1005040004000e36100204a00b08cd0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798ea02d192a39a8cc7a701730073011001020402d19683030193a38cc7b2a57300000193c2b2a57301007473027303830108cdeeac93b1a57304";
