@@ -21,7 +21,7 @@ import { RemoteRefusal, type Remote } from "../src/remote.ts";
 import { callTool, listTools } from "../src/server.ts";
 import { entropyToWords, generateEntropy, PhraseError, seedOf, wordsToEntropy } from "../src/wallet/bip39.ts";
 import { assertOwnIds, checkHeaders, checkSwapPrice, CheckRefusal, constantProductOut } from "../src/wallet/checks.ts";
-import { parseExact, ScanError, type ErgoScan, type ScanBox } from "../src/wallet/ergoscan.ts";
+import { afterPending, createErgoScan, parseExact, ScanError, type ErgoScan, type ScanBox, type ScanPending } from "../src/wallet/ergoscan.ts";
 import { deriveKey, eip12Box, signWithKey, unreadableTree } from "../src/wallet/key.ts";
 import { createKeySigner, redactPhrases } from "../src/wallet/keysigner.ts";
 import { assertSealed, checkWalletDir, createWallet, credentialPassword, defaultPolicy, loadPassword, openWallet, policyFingerprint, readKeystore, resealPolicy, unseal, WalletError, withSecret } from "../src/wallet/store.ts";
@@ -184,7 +184,7 @@ const scanBox = (box: TxBox, spent: string | null = null): ScanBox => ({
   settlementHeight: 1_939_000,
 });
 
-function fakeScan(boxes: TxBox[], calls: Calls, more: { spent?: Set<string>; pending?: Set<string>; down?: boolean; submit?: (text: string) => string } = {}): ErgoScan {
+function fakeScan(boxes: TxBox[], calls: Calls, more: { spent?: Set<string>; pending?: Set<string>; waiting?: ScanPending; down?: boolean; submit?: (text: string) => string } = {}): ErgoScan {
   const fail = () => {
     if (more.down) throw new ScanError("ErgoScan is not reachable (TimeoutError)");
   };
@@ -206,10 +206,15 @@ function fakeScan(boxes: TxBox[], calls: Calls, more: { spent?: Set<string>; pen
       fail();
       return more.pending ?? new Set();
     },
+    async pending() {
+      calls.scan.push("waiting");
+      fail();
+      return more.waiting ?? { transactions: 0, spent: new Set<string>(), received: [], complete: true };
+    },
     async balance() {
       calls.scan.push("balance");
       fail();
-      return { confirmed: { nanoErgs: "1500000000", tokens: [{ tokenId: SIGUSD, amount: "250", name: "SigUSD", decimals: 2 }] }, unconfirmed: { nanoErgs: "0", tokens: [] } };
+      return { nanoErgs: "1500000000", tokens: [{ tokenId: SIGUSD, amount: "250", name: "SigUSD", decimals: 2 }] };
     },
     async unspent() {
       calls.scan.push("unspent");
@@ -949,9 +954,41 @@ test("read tools: the balance and the history come from ErgoScan", async () => {
   const balance = await run(ctx, "wallet_balance", {});
   assert.equal(balance.json.source, "ergoscan");
   assert.equal(balance.json.confirmed.erg, "1.5");
+  assert.deepEqual([balance.json.pendingTransactions, balance.json.afterPending], [0, null]);
   assert.deepEqual(balance.json.confirmed.tokens[0], { tokenId: SIGUSD, name: "SigUSD", raw: "250", decimals: 2, amount: "2.5", allowed: true });
   const ledger = await run(ctx, "wallet_ledger", { limit: 5 });
   assert.equal(ledger.json.chain[0].txId, "c".repeat(64));
+});
+
+test("the balance while a chain of trades is pending: the change passed along counts once", async () => {
+  const id = (n: number) => n.toString(16).padStart(64, "0");
+  const me = "9".repeat(51);
+  // 5 ERG and 250 raw SigUSD in one box; three trades in a row spend it, then each other's change.
+  const change = (n: number, value: string, sigusd: string) => ({ boxId: id(n), value, address: me, assets: [{ tokenId: SIGUSD, amount: sigusd, name: "SigUSD", decimals: 2 }] });
+  const items = [
+    { inputs: [{ boxId: id(1) }, { boxId: id(90) }], outputs: [{ boxId: id(91), value: "7", address: "pool", assets: [] }, change(2, "4900000000", "260")] },
+    { inputs: [{ boxId: id(2) }, { boxId: id(91) }], outputs: [change(3, "4800000000", "270")] },
+    { inputs: [{ boxId: id(3) }], outputs: [change(4, "4700000000", "280"), { boxId: id(92), value: "1000000", address: "order", assets: [{ tokenId: SIGUSD, amount: "5" }] }] },
+  ];
+  const answer = (total: number) => createErgoScan({ base: "https://scan.example", fetchImpl: (async () => new Response(JSON.stringify({ items, total }))) as unknown as typeof fetch });
+  const waiting = await answer(3).pending(me);
+  assert.deepEqual([waiting.transactions, waiting.complete, waiting.received.map((box) => box.boxId)], [3, true, [id(2), id(3), id(4)]]);
+  assert.deepEqual([...(await answer(3).pendingSpends(me))].sort(), [id(1), id(2), id(3), id(90), id(91)]);
+  const held = [{ boxId: id(1), value: "5000000000", assets: [{ tokenId: SIGUSD, amount: "250", name: "SigUSD", decimals: 2 }] }, { boxId: id(5), value: "1000000", assets: [] }];
+  assert.deepEqual(afterPending(held, waiting), { nanoErgs: "4701000000", tokens: [{ tokenId: SIGUSD, amount: "280", name: "SigUSD", decimals: 2 }] });
+  // Mined between the two reads: its box is in both lists and counts once.
+  assert.equal(afterPending([...held, { boxId: id(4), value: "4700000000", assets: [] }], waiting).nanoErgs, "4701000000");
+  assert.deepEqual([(await answer(140).pending(me)).complete, (await answer(140).pending(me)).transactions], [false, 140]);
+
+  // The tool: the last block and what the pending trades leave, never the sum of every change.
+  const w = makeWallet("chain");
+  const { ctx } = keyContext(w, {}, [], { waiting });
+  const { json } = await run(ctx, "wallet_balance", {});
+  assert.deepEqual([json.confirmed.erg, json.pendingTransactions, json.afterPending.erg, json.afterPending.tokens[0].amount], ["1.5", 3, "4.7", "2.8"]);
+  assert.equal(json.pending, undefined);
+  // More pending than one answer lists: no total is told.
+  const many = keyContext(makeWallet("many"), {}, [], { waiting: { ...waiting, transactions: 140, complete: false } });
+  assert.deepEqual([(await run(many.ctx, "wallet_balance", {})).json.pendingTransactions, (await run(many.ctx, "wallet_balance", {})).json.afterPending], [140, null]);
 });
 
 test("redaction: no answer, log, error, file or stack carries the phrase, the entropy, the seed, the key or the password", async () => {

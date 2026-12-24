@@ -118,6 +118,9 @@ export function fakeScan(boxes: TxBox[], calls: Calls, spent: Set<string> = new 
       calls.scan.push("pending");
       return new Set();
     },
+    async pending() {
+      return { transactions: 0, spent: new Set<string>(), received: [], complete: true };
+    },
     balance: no,
     unspent: no,
     history: no,

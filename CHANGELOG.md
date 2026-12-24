@@ -2,6 +2,13 @@
 
 Releases that change what the wallet checks before a signature say so under **Checks**.
 
+## 0.6.1 (2026-12-24)
+
+- `wallet_balance`: while transactions wait in the mempool it answers `pendingTransactions` and
+  `afterPending`, what the wallet holds once they confirm. Before, `pending` added up the change of every
+  waiting transaction, also the change the next one had already spent, so ten trades in a row could read as
+  many times the wallet's ERG. No check and no limit used that number.
+
 ## 0.6.0 (2026-12-24)
 
 Stricter checks against an endpoint that builds something else than was asked. The hosted ErgoDEX

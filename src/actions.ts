@@ -47,7 +47,7 @@ import { CODE_LENGTH, createOffer, LINK, type EventBody, type EventRow, type Sig
 import { RemoteRefusal, type Remote } from "./remote.ts";
 import { assertOwnIds, checkReceived, checkSwapPrice, CheckRefusal, CL_CONFIG_NFT, cancelInputRefusal, foreignInputRefusal, fullRangePool as poolRead, ld2Priced, ld2VenueOut, VENUE_WORDS, type Ld2QuotedVenue, type PriceCheck } from "./wallet/checks.ts";
 import { nodeTxId, reducedOf, unreadableTree } from "./wallet/key.ts";
-import type { ErgoScan } from "./wallet/ergoscan.ts";
+import { afterPending, type ErgoScan, type ScanHoldings } from "./wallet/ergoscan.ts";
 
 /** The owner's limits or the transaction check stopped the action: nothing was signed. */
 export class PolicyRefusal extends Error {}
@@ -884,12 +884,15 @@ export const ACTION_TOOLS: readonly ActionTool[] = [
     name: "wallet_balance",
     title: "Wallet balance (ErgoScan)",
     kind: "status",
-    description: "What the wallet holds, read from ErgoScan (api.ergoscan.me), apart from ErgoDEX's API: ERG and every token, confirmed and pending, raw and in whole units where the decimals are known, and how many unspent boxes it has.",
+    description: "What the wallet holds, read from ErgoScan (api.ergoscan.me), apart from ErgoDEX's API: ERG and every token, raw and in whole units where the decimals are known, and how many unspent boxes it has. `confirmed` is the last block; while transactions of the wallet wait in the mempool, `afterPending` is what it holds once they confirm, each change counted once: go by that one for the next trade.",
     inputSchema: object({}),
     run: async (_args, ctx) => {
       if (!ctx.scan) throw new PolicyRefusal("no ErgoScan is configured for this agent; use get_balances");
-      const [balance, boxes] = await Promise.all([ctx.scan.balance(ctx.config.address), ctx.scan.unspent(ctx.config.address)]);
-      const side = (row: (typeof balance)["confirmed"]) => ({
+      // The mempool before the boxes: a transaction mined between the two reads is in both, and a box counts once.
+      const waiting = await ctx.scan.pending(ctx.config.address);
+      const boxes = await ctx.scan.unspent(ctx.config.address);
+      const balance = await ctx.scan.balance(ctx.config.address);
+      const side = (row: ScanHoldings) => ({
         erg: nanoText(BigInt(row.nanoErgs)),
         nanoErg: row.nanoErgs,
         tokens: row.tokens.map((token) => {
@@ -897,7 +900,7 @@ export const ACTION_TOOLS: readonly ActionTool[] = [
           return { tokenId: token.tokenId, name: token.name, raw: token.amount, decimals, amount: decimals == null ? null : wholeUnits(BigInt(token.amount), decimals), allowed: ctx.config.tokens.has(token.tokenId) };
         }),
       });
-      return { address: ctx.config.address, source: "ergoscan", confirmed: side(balance.confirmed), pending: side(balance.unconfirmed), unspentBoxes: boxes.length };
+      return { address: ctx.config.address, source: "ergoscan", confirmed: side(balance), pendingTransactions: waiting.transactions, afterPending: waiting.transactions > 0 && waiting.complete ? side(afterPending(boxes, waiting)) : null, unspentBoxes: boxes.length };
     },
   },
   {

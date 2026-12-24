@@ -364,7 +364,7 @@ Whoever holds the token can trade inside your limits. Treat it like a password.
 | Tool | What it does |
 | --- | --- |
 | `agent_status` | The wallet, the mode, the limits and what is left of them today |
-| `wallet_balance` | ERG and tokens, confirmed and pending, read from ErgoScan |
+| `wallet_balance` | ERG and tokens, confirmed and once the waiting transactions confirm, read from ErgoScan |
 | `wallet_ledger` | What this agent signed, and the wallet's last transactions on chain |
 | `swap` | Market swap through Smart Route, one transaction |
 | `limit_order` | A limit order at a price or better |

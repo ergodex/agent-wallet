@@ -28,9 +28,43 @@ export interface ScanBox extends TxBox {
   settlementHeight: number | null;
 }
 
-export interface ScanBalance {
-  confirmed: { nanoErgs: string; tokens: { tokenId: string; amount: string; name: string | null; decimals: number | null }[] };
-  unconfirmed: { nanoErgs: string; tokens: { tokenId: string; amount: string; name: string | null; decimals: number | null }[] };
+export interface ScanHoldings {
+  nanoErgs: string;
+  tokens: { tokenId: string; amount: string; name: string | null; decimals: number | null }[];
+}
+
+/** What a box holds, as far as a balance needs it. */
+export type HeldBox = Pick<ScanBox, "boxId" | "value" | "assets">;
+
+/** The pending transactions of an address. */
+export interface ScanPending {
+  transactions: number;
+  /** Ids of the boxes they spend, whoever owns them. */
+  spent: Set<string>;
+  /** The boxes they pay to the address: a chain's own change included, also when the next one spends it. */
+  received: HeldBox[];
+  /** False when there are more than ErgoScan lists at once: no total can be told. */
+  complete: boolean;
+}
+
+/**
+ * What an address holds once its pending transactions confirm: its confirmed boxes and the ones it is about
+ * to receive, less every box a pending transaction spends. Ten trades in a row pass one change along: it
+ * counts once, not ten times.
+ */
+export function afterPending(unspent: readonly HeldBox[], pending: Pick<ScanPending, "spent" | "received">): ScanHoldings {
+  const boxes = new Map([...unspent, ...pending.received].map((box) => [box.boxId, box]));
+  const tokens = new Map<string, { amount: bigint; name: string | null; decimals: number | null }>();
+  let nano = 0n;
+  for (const box of boxes.values()) {
+    if (pending.spent.has(box.boxId)) continue;
+    nano += BigInt(box.value);
+    for (const asset of box.assets) {
+      const held = tokens.get(asset.tokenId);
+      tokens.set(asset.tokenId, { amount: (held?.amount ?? 0n) + BigInt(asset.amount), name: held?.name ?? asset.name ?? null, decimals: held?.decimals ?? asset.decimals ?? null });
+    }
+  }
+  return { nanoErgs: nano.toString(), tokens: [...tokens].map(([tokenId, held]) => ({ tokenId, amount: held.amount.toString(), name: held.name, decimals: held.decimals })) };
 }
 
 export interface ErgoScan {
@@ -41,7 +75,9 @@ export interface ErgoScan {
   headers(count?: number): Promise<Record<string, unknown>[]>;
   /** Box ids that pending transactions of `address` spend. */
   pendingSpends(address: string): Promise<Set<string>>;
-  balance(address: string): Promise<ScanBalance>;
+  pending(address: string): Promise<ScanPending>;
+  /** The confirmed balance. */
+  balance(address: string): Promise<ScanHoldings>;
   /** The address's unspent boxes (confirmed), at most 500. */
   unspent(address: string): Promise<ScanBox[]>;
   /** The address's last transactions, newest first. */
@@ -189,6 +225,22 @@ export function createErgoScan(options: ScanOptions): ErgoScan {
     return text;
   };
 
+  async function pendingOf(who: string): Promise<ScanPending> {
+    const body = await getJson(`/api/v1/mempool/transactions/byAddress/${address(who)}?limit=100`, "the pending transactions");
+    const items: any[] = Array.isArray(body?.items) ? body.items : [];
+    const spent = new Set<string>();
+    const received: HeldBox[] = [];
+    for (const tx of items) {
+      for (const input of Array.isArray(tx?.inputs) ? tx.inputs : []) if (HEX64.test(String(input?.boxId))) spent.add(input.boxId);
+      for (const out of Array.isArray(tx?.outputs) ? tx.outputs : []) {
+        if (out?.address !== who || !HEX64.test(String(out?.boxId))) continue;
+        received.push({ boxId: out.boxId, value: digits(out.value, "a value"), assets: (Array.isArray(out.assets) ? out.assets : []).map((asset: any) => ({ tokenId: String(asset?.tokenId), amount: digits(asset?.amount, "a token amount"), name: typeof asset?.name === "string" ? asset.name : null, decimals: Number.isInteger(asset?.decimals) ? asset.decimals : null })) });
+      }
+    }
+    const total = Number(body?.total);
+    return { transactions: Number.isInteger(total) && total > items.length ? total : items.length, spent, received, complete: !(total > items.length) };
+  }
+
   return {
     base,
     async box(boxId) {
@@ -207,18 +259,17 @@ export function createErgoScan(options: ScanOptions): ErgoScan {
       return rows;
     },
     async pendingSpends(who) {
-      const body = await getJson(`/api/v1/mempool/transactions/byAddress/${address(who)}?limit=100`, "the pending transactions");
-      const spent = new Set<string>();
-      for (const tx of Array.isArray(body?.items) ? body.items : []) for (const input of Array.isArray(tx?.inputs) ? tx.inputs : []) if (HEX64.test(String(input?.boxId))) spent.add(input.boxId);
-      return spent;
+      return (await pendingOf(who)).spent;
     },
+    pending: pendingOf,
     async balance(who) {
       const body = await getJson(`/api/v1/addresses/${address(who)}/balance/total`, "the balance");
-      const side = (row: any) => ({
+      // Its `unconfirmed` adds up every pending output, a chain's change once per transaction: see afterPending.
+      const row = body?.confirmed;
+      return {
         nanoErgs: digits(row?.nanoErgs ?? 0, "a balance"),
         tokens: (Array.isArray(row?.tokens) ? row.tokens : []).map((token: any) => ({ tokenId: String(token?.tokenId), amount: digits(token?.amount, "a token balance"), name: typeof token?.name === "string" ? token.name : null, decimals: Number.isInteger(token?.decimals) ? token.decimals : null })),
-      });
-      return { confirmed: side(body?.confirmed), unconfirmed: side(body?.unconfirmed) };
+      };
     },
     async unspent(who) {
       const body = await getJson(`/api/v1/boxes/unspent/byAddress/${address(who)}?limit=500`, "the unspent boxes");
