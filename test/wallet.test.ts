@@ -1423,7 +1423,7 @@ test("cli: --ergopay is a limit like the others: set at creation or by policy-se
 
 /* ---------------- a V3 position's change ---------------- */
 
-const OPS = (JSON.parse(readFileSync(new URL("./fixtures/ops-builds.json", import.meta.url), "utf8")) as { name: string; args: { positionId: string }; unsigned: Fixture["unsigned"] }[]);
+const OPS = (JSON.parse(readFileSync(fixturePath("ops-builds.json"), "utf8")) as { name: string; args: { positionId: string }; unsigned: Fixture["unsigned"] }[]);
 
 test("live: a V3 position is collected, changed and closed with the wallet's own boxes signed and the contract left to the node", async () => {
   for (const [label, action, args] of [["cl-collect-t2t", "v3_collect", {}], ["cl-remove-t2t", "v3_adjust", { removePercent: 10 }], ["cl-close-t2t", "v3_close", {}]] as const) {
