@@ -10,7 +10,7 @@ import { ACTION_TOOLS, swapOutputsRefusal, type ActionContext } from "../src/act
 import { approvalFile, ergToNano, nanoText, policyApproved, policyHash, publicConfig, readConfig, stopFile, stopRefusal, stopState } from "../src/config.ts";
 import { Ledger } from "../src/ledger.ts";
 import { codeHash, CODE_ALPHABET, createOffer, emitEvent, LINK, linkPaths, offerTaken, watchStop, type EventBody } from "../src/link.ts";
-import { RemoteRefusal, createRemote, type Remote } from "../src/remote.ts";
+import { MAX_WAIT_S, RemoteRefusal, createRemote, rateLimitWait, type Remote } from "../src/remote.ts";
 import { callTool, handleMessage, listTools, passThrough, withoutPaths } from "../src/server.ts";
 import { assertSameTx, nodeSign, signRequest } from "../src/signer.ts";
 import { base58Encode, blake2b } from "../src/shared/hash.ts";
@@ -479,6 +479,42 @@ test("remote client: one JSON-RPC POST per call with the endpoint's password whe
   await assert.rejects(remote.call("get_dca_quote", {}), (error: unknown) => error instanceof RemoteRefusal && error.message === "quote: no route");
   assert.equal(seen[0].auth, `Basic ${Buffer.from("u:p").toString("base64")}`);
   assert.deepEqual(seen[1].body.params, { name: "get_quote", arguments: { sell: "ERG" } });
+});
+
+test("remote client: a short rate limit is waited out once, a long one and a signed transaction's go to the model as they are", async () => {
+  const limited = (seconds: number) => ({ content: [{ type: "text", text: `limit order: rate limited (too many requests); retry after ${seconds} s` }], isError: true });
+  const good = { content: [{ type: "text", text: '{"ok":true}' }], isError: false };
+  const client = (answers: unknown[]) => {
+    const [waits, told, asked]: [number[], string[], string[]] = [[], [], []];
+    const fetchImpl = (async (_url: string, init: RequestInit) => {
+      const body = JSON.parse(String(init.body));
+      asked.push(body.params.name);
+      const next = answers.shift();
+      if (typeof next === "number") return new Response("{}", { status: 429, headers: { "retry-after": String(next) } });
+      return new Response(JSON.stringify({ jsonrpc: "2.0", id: body.id, result: next }), { status: 200 });
+    }) as unknown as typeof fetch;
+    const remote = createRemote({ url: "https://endpoint.example/mcp", fetchImpl, sleep: async (ms) => void waits.push(ms), onWait: (tool, seconds) => void told.push(`${tool} ${seconds}`) });
+    return { remote, waits, told, asked };
+  };
+  // The live refusal of 2026-12-24, at the 16th order of a minute.
+  const once = client([limited(20), good]);
+  assert.deepEqual(await once.remote.call("build_limit_order", {}), { ok: true });
+  assert.deepEqual([once.waits, once.told, once.asked.length], [[21_000], ["build_limit_order 20"], 2]);
+  // The endpoint's own 429, and only one wait: a second refusal is the answer.
+  const twice = client([7, limited(12)]);
+  await assert.rejects(twice.remote.call("build_cancel_order", {}), (error: unknown) => error instanceof RemoteRefusal && /retry after 12 s/.test(error.message));
+  assert.deepEqual([twice.waits, twice.asked.length], [[8_000], 2]);
+  const long = client([limited(MAX_WAIT_S + 1), good]);
+  await assert.rejects(long.remote.call("build_limit_order", {}), /retry after 26 s/);
+  assert.deepEqual([long.waits, long.asked.length], [[], 1]);
+  const signed = client([limited(5), good]);
+  await assert.rejects(signed.remote.call("submit_signed_tx", { tx: "{}" }), /retry after 5 s/);
+  assert.deepEqual([signed.waits, signed.asked.length], [[], 1]);
+  // Any other refusal is not a wait.
+  const other = client([{ content: [{ type: "text", text: "limit order: the wallet holds 1 ERG" }], isError: true }, good]);
+  await assert.rejects(other.remote.call("build_limit_order", {}), /the wallet holds 1 ERG/);
+  assert.equal(other.asked.length, 1);
+  assert.equal(rateLimitWait(new Error("rate limited; retry after 5 s")), null);
 });
 
 /* ---------------- the owner's switches ---------------- */

@@ -19,7 +19,7 @@ export interface ContextParts {
 }
 
 export function createContext(env: Record<string, string | undefined> = process.env, config: AgentConfig = readConfig(env), parts: ContextParts = {}): ActionContext {
-  const remote = parts.remote ?? createRemote({ url: config.mcpUrl, auth: config.mcpAuth });
+  const remote = parts.remote ?? createRemote({ url: config.mcpUrl, auth: config.mcpAuth, onWait: (tool, seconds) => write({ type: "remote_wait", tool, seconds }) });
   const scan = parts.scan !== undefined ? parts.scan : config.ergoscanUrl ? createErgoScan({ base: config.ergoscanUrl }) : null;
   // stdout belongs to the protocol: the log goes to stderr.
   const write = parts.write ?? ((line: Record<string, unknown>) => void process.stderr.write(`${JSON.stringify({ at: new Date().toISOString(), ...line })}\n`));

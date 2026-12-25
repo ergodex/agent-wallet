@@ -2,6 +2,15 @@
 
 Releases that change what the wallet checks before a signature say so under **Checks**.
 
+## 0.6.4 (2026-12-25)
+
+- When the endpoint answers that too many requests came in a minute and names a wait of up to 25 seconds,
+  the wallet waits that long once and asks again by itself. The 16th order of a minute no longer fails. A
+  longer wait goes to the model as before, and a signed transaction is never sent a second time. The log
+  names each wait (`remote_wait`).
+
+No check changed.
+
 ## 0.6.3 (2026-12-24)
 
 - Limit, stop, DCA, smart and LithosDex orders and every cancel pay the network 0.001 ERG instead of

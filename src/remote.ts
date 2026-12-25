@@ -19,16 +19,34 @@ export interface Remote {
 /** The remote tool answered with a refusal (isError): its text is for the agent to read. */
 export class RemoteRefusal extends Error {}
 
+/**
+ * The longest "retry after" served here, in seconds. A longer one goes to the model as it is: a client gives
+ * a tool call about a minute, and a call it gave up on must not trade behind its back.
+ */
+export const MAX_WAIT_S = 25;
+
+/** Seconds the endpoint asks to wait when it refused only for its rate limit, else null. */
+export function rateLimitWait(error: unknown): number | null {
+  if (!(error instanceof RemoteRefusal)) return null;
+  const asked = /\brate limited\b.*\bretry after (\d{1,4}) s\b/s.exec(error.message);
+  return asked ? Number(asked[1]) : null;
+}
+
 export interface RemoteOptions {
   url: string;
   /** "user:password" for an endpoint behind HTTP Basic auth (ERGODEX_MCP_AUTH); the hosted endpoint needs none. */
   auth?: string;
   fetchImpl?: typeof fetch;
   timeoutMs?: number;
+  /** In place of the clock, for a test. */
+  sleep?: (ms: number) => Promise<void>;
+  /** Told of each wait for the endpoint's rate limit. */
+  onWait?: (tool: string, seconds: number) => void;
 }
 
 export function createRemote(options: RemoteOptions): Remote {
   const fetchImpl = options.fetchImpl ?? fetch;
+  const sleep = options.sleep ?? ((ms: number) => new Promise<void>((done) => setTimeout(done, ms)));
   let id = 0;
   let listed: RemoteTool[] | null = null;
   async function rpc(method: string, params: unknown): Promise<any> {
@@ -52,19 +70,32 @@ export function createRemote(options: RemoteOptions): Remote {
     if (body?.error) throw new Error(`remote: ${String(body.error.message ?? "error").slice(0, 200)}`);
     return body?.result;
   }
+  async function ask(name: string, args: Record<string, unknown>): Promise<any> {
+    const result = await rpc("tools/call", { name, arguments: args });
+    const text = String(result?.content?.[0]?.text ?? "");
+    if (result?.isError) throw new RemoteRefusal(text || "the tool refused");
+    try {
+      return JSON.parse(text);
+    } catch {
+      throw new Error("the tool's answer is not JSON");
+    }
+  }
   return {
     async tools() {
       listed ??= ((await rpc("tools/list", {}))?.tools ?? []) as RemoteTool[];
       return listed;
     },
     async call(name, args) {
-      const result = await rpc("tools/call", { name, arguments: args });
-      const text = String(result?.content?.[0]?.text ?? "");
-      if (result?.isError) throw new RemoteRefusal(text || "the tool refused");
       try {
-        return JSON.parse(text);
-      } catch {
-        throw new Error("the tool's answer is not JSON");
+        return await ask(name, args);
+      } catch (error) {
+        // A refusal for the rate limit did nothing: a short one is waited out once and asked again. Never for a
+        // signed transaction: whether that one goes out late is for the caller to see.
+        const seconds = name === "submit_signed_tx" ? null : rateLimitWait(error);
+        if (seconds == null || seconds > MAX_WAIT_S) throw error;
+        options.onWait?.(name, seconds);
+        await sleep((seconds + 1) * 1000);
+        return ask(name, args);
       }
     },
   };
