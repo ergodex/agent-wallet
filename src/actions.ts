@@ -60,8 +60,9 @@ export interface ActionContext {
    * Signs an unsigned transaction with the owner's signer; returns the signed JSON text. `prepared`: what
    * `prepare` returned. `more.reduced`: the checked transaction's reduced form (base64), which the agent's
    * own key signs in its place (a LithosDex V2 cancel); another signer signs the transaction itself.
+   * `more.ownInputs`: the agent's own key signs the wallet's boxes only (Checked.ownInputs).
    */
-  sign: (unsigned: unknown, prepared?: unknown, more?: { reduced?: string }) => Promise<string>;
+  sign: (unsigned: unknown, prepared?: unknown, more?: { reduced?: string; ownInputs?: boolean }) => Promise<string>;
   /** The key signer's last checks before a signature (signing context, the soft check on ErgoScan); throws a refusal. */
   prepare?: (unsigned: unknown) => Promise<unknown>;
   /** ErgoScan: the wallet's balance and history, the second relay and status (wallet/ergoscan.ts). */
@@ -298,6 +299,12 @@ interface Checked {
    * own key signs this in its place (a LithosDex V2 cancel, whose order box its library cannot evaluate).
    */
   reduced?: string;
+  /**
+   * The key signs the wallet's own boxes and leaves the contract beside them to the node, as the site's
+   * wallets do. A V3 position's change and close: its library runs out of stack on the first and stops at
+   * the second (a branch that reads a context variable the close does not carry). The contract asks no key.
+   */
+  ownInputs?: boolean;
 }
 
 /**
@@ -355,7 +362,7 @@ async function finish(ctx: ActionContext, checked: Checked): Promise<Record<stri
   if (!entry) throw new PolicyRefusal("nothing was signed: another process of this wallet used up what was left of the owner's 24 hour limits in the meantime");
   let signedText: string;
   try {
-    signedText = await ctx.sign(checked.unsigned, prepared, checked.reduced != null ? { reduced: checked.reduced } : undefined);
+    signedText = await ctx.sign(checked.unsigned, prepared, checked.reduced != null ? { reduced: checked.reduced } : checked.ownInputs ? { ownInputs: true } : undefined);
   } catch (error) {
     ledger.release(entry);
     if (error instanceof CheckRefusal) throw new PolicyRefusal(`nothing was signed: ${error.message}`);
@@ -1432,7 +1439,7 @@ export const ACTION_TOOLS: readonly ActionTool[] = [
       const built = await ctx.remote.call("build_v3_collect", { positionId, ...wallet(ctx.config), minerFee: Number(POSITION_MINER_FEE) });
       const { boxId } = ownPositionBox(ctx, built?.unsigned, positionId);
       const net = flows(ctx, built.unsigned, clChangeRule(positionId, POSITION_MINER_FEE), "the fee collection");
-      return finish(ctx, { kind: "pool", summary: `collect the fees of V3 position ${positionId.slice(0, 8)}`, unsigned: built.unsigned, net, spends: [boxId] });
+      return finish(ctx, { kind: "pool", summary: `collect the fees of V3 position ${positionId.slice(0, 8)}`, unsigned: built.unsigned, net, spends: [boxId], ownInputs: true });
     },
   },
   {
@@ -1459,7 +1466,7 @@ export const ACTION_TOOLS: readonly ActionTool[] = [
       const next = adjustedReserves(read, change);
       const net = flows(ctx, built.unsigned, clChangeRule(positionId, POSITION_MINER_FEE, next), "the change");
       const what = change.action === "remove" ? `remove ${change.percent} % of` : `add ${change.amount} of side ${change.side} to`;
-      return finish(ctx, { kind: "pool", summary: `${what} V3 position ${positionId.slice(0, 8)}`, unsigned: built.unsigned, net, spends: [boxId], extra: { newReserves: { x: next.x.toString(), y: next.y.toString() } } });
+      return finish(ctx, { kind: "pool", summary: `${what} V3 position ${positionId.slice(0, 8)}`, unsigned: built.unsigned, net, spends: [boxId], ownInputs: true, extra: { newReserves: { x: next.x.toString(), y: next.y.toString() } } });
     },
   },
   {
@@ -1477,7 +1484,7 @@ export const ACTION_TOOLS: readonly ActionTool[] = [
       const { boxId } = ownPositionBox(ctx, built?.unsigned, positionId);
       const net = flows(ctx, built.unsigned, clWithdrawRule(positionId, POSITION_MINER_FEE), "the close");
       // The key leaves to be burnt: it has no market price, everything it stood for comes back.
-      return finish(ctx, { kind: "pool", summary: `close V3 position ${positionId.slice(0, 8)}`, unsigned: built.unsigned, net, spends: [boxId], unvalued: [positionId] });
+      return finish(ctx, { kind: "pool", summary: `close V3 position ${positionId.slice(0, 8)}`, unsigned: built.unsigned, net, spends: [boxId], ownInputs: true, unvalued: [positionId] });
     },
   },
 ];

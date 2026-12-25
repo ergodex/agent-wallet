@@ -1420,3 +1420,70 @@ test("cli: --ergopay is a limit like the others: set at creation or by policy-se
   assert.equal(set.code, 2);
   assert.match(set.err, /asks the owner at a terminal/);
 });
+
+/* ---------------- a V3 position's change ---------------- */
+
+const OPS = (JSON.parse(readFileSync(new URL("./fixtures/ops-builds.json", import.meta.url), "utf8")) as { name: string; args: { positionId: string }; unsigned: Fixture["unsigned"] }[]);
+
+test("live: a V3 position is collected, changed and closed with the wallet's own boxes signed and the contract left to the node", async () => {
+  for (const [label, action, args] of [["cl-collect-t2t", "v3_collect", {}], ["cl-remove-t2t", "v3_adjust", { removePercent: 10 }], ["cl-close-t2t", "v3_close", {}]] as const) {
+    const f = structuredClone(OPS.find((item) => item.name === label) as (typeof OPS)[number]);
+    const positionId = f.args.positionId;
+    const at = f.unsigned.inputs.findIndex((box) => box.additionalRegisters?.R4 != null && box.assets?.[0]?.tokenId === positionId);
+    const position = f.unsigned.inputs[at];
+    const [xId, yId] = [position.assets?.[1].tokenId as string, position.assets?.[2].tokenId as string];
+    const w = makeWallet(`position-${action}`, { maxErgPerTx: "5", actions: ["pool"], tokens: { verified: true, extra: [xId, yId].map((id) => ({ id, decimals: 0 })) } });
+    const owner = f.unsigned.inputs.find((_, index) => index !== at)?.ergoTree;
+    for (const input of f.unsigned.inputs) {
+      if (input.ergoTree === owner) input.ergoTree = w.tree;
+      input.boxId = boxIdOf(input) as string;
+    }
+    for (const output of f.unsigned.outputs) if (output.ergoTree === owner) output.ergoTree = w.tree;
+    const height = Math.max(...f.unsigned.outputs.map((box) => Number(box.creationHeight)));
+    const answers = { ...liveAnswers(null), [`build_${action}`]: { unsigned: f.unsigned, positionId }, list_v3_positions: { positions: [{ positionId, tokenX: { id: xId }, tokenY: { id: yId } }] }, get_block_headers: { headers: headersAt(height + 1) } };
+    const made = keyContext(w, answers, f.unsigned.inputs);
+    const answer = await run(made.ctx, action, { positionId, ...args });
+    assert.equal(answer.isError, false, `${action}: ${answer.text}`);
+    assert.equal(answer.json.status, "sent", action);
+    const sent = JSON.parse(made.calls.remote.find((call) => call.name === "submit_signed_tx")?.args.tx as string) as { inputs: { boxId: string; spendingProof: { proofBytes: string; extension: Record<string, string> } }[] };
+    assert.deepEqual(sent.inputs.map((input) => input.boxId), f.unsigned.inputs.map((input) => input.boxId), action);
+    // The wallet's boxes carry its signature (56 bytes); the position's box an empty proof with the context variables of the build.
+    assert.deepEqual(sent.inputs.map((input) => input.spendingProof.proofBytes.length), f.unsigned.inputs.map((_, index) => (index === at ? 0 : 112)), action);
+    assert.deepEqual(sent.inputs[at].spendingProof.extension, (position as { extension?: Record<string, string> }).extension ?? {}, action);
+  }
+});
+
+test("signing: only the inputs named are proven; a wrong list signs nothing", () => {
+  const w = makeWallet("only-inputs");
+  const f = rekey("ERG to SigUSD 1 ERG", w.tree);
+  const at = f.unsigned.inputs.flatMap((box, index) => (box.ergoTree === w.tree ? [index] : []));
+  const built = Math.max(...f.unsigned.outputs.map((box) => Number(box.creationHeight)));
+  const sign = (only: number[]) => withSecret(readKeystore(w.dir), PASSWORD, (secret) => signWithKey(secret, { unsigned: f.unsigned, inputs: f.unsigned.inputs.map(eip12Box), dataInputs: f.unsigned.dataInputs.map(eip12Box), headers: headersAt(built + 1), only }));
+  const signed = sign(at);
+  assert.deepEqual((JSON.parse(signed.text) as { inputs: { spendingProof: { proofBytes: string } }[] }).inputs.map((input) => input.spendingProof.proofBytes.length > 0), f.unsigned.inputs.map((_, index) => at.includes(index)));
+  assert.throws(() => sign([]), /no such inputs to sign/);
+  assert.throws(() => sign([99]), /no such inputs to sign/);
+});
+
+test("signing: a build that runs the library's stack out does not take the next signatures with it", () => {
+  const w = makeWallet("trap");
+  const f = structuredClone(OPS.find((item) => item.name === "cl-remove-t2t") as (typeof OPS)[number]);
+  const owner = f.unsigned.inputs.find((box) => box.ergoTree.startsWith("0008cd"))?.ergoTree;
+  for (const input of f.unsigned.inputs) {
+    if (input.ergoTree === owner) input.ergoTree = w.tree;
+    input.boxId = boxIdOf(input) as string;
+  }
+  for (const output of f.unsigned.outputs) if (output.ergoTree === owner) output.ergoTree = w.tree;
+  const plain = rekey("ERG to SigUSD 1 ERG", w.tree);
+  const built = Math.max(...plain.unsigned.outputs.map((box) => Number(box.creationHeight)));
+  // Every input proven, the position's contract too: it stops for want of stack on some engines and passes on others.
+  for (let turn = 0; turn < 3; turn += 1) {
+    try {
+      withSecret(readKeystore(w.dir), PASSWORD, (secret) => signWithKey(secret, { unsigned: f.unsigned, inputs: f.unsigned.inputs.map(eip12Box), dataInputs: f.unsigned.dataInputs.map(eip12Box), headers: headersAt(Number(f.unsigned.outputs[0].creationHeight) + 1) }));
+    } catch (error) {
+      assert.match((error as Error).message, /could not sign this transaction|does not verify/);
+    }
+    const signed = withSecret(readKeystore(w.dir), PASSWORD, (secret) => signWithKey(secret, { unsigned: plain.unsigned, inputs: plain.unsigned.inputs.map(eip12Box), dataInputs: plain.unsigned.dataInputs.map(eip12Box), headers: headersAt(built + 1) }));
+    assert.match(signed.txId, /^[0-9a-f]{64}$/, `turn ${turn}`);
+  }
+});

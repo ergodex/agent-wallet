@@ -12,31 +12,43 @@
  * is not wiped by free(): a process that can read this one's memory can read the key, which is why the
  * HTTP mode is meant to run under its own OS user (README, the safety model).
  */
-import {
-  BlockHeader,
-  BlockHeaders,
-  DerivationPath,
+import { createRequire } from "node:module";
+import type {
   ErgoBoxes,
   ErgoStateContext,
   ErgoTree,
   ExtSecretKey,
-  NetworkAddress,
-  NetworkPrefix,
-  Parameters,
-  PreHeader,
   ReducedTransaction,
   SecretKey,
   SecretKeys,
   Transaction,
   UnsignedTransaction,
   Wallet,
-  verify_signature,
-  verify_tx_input_proof,
 } from "ergo-lib-wasm-nodejs";
 import { unsignedJsonInNodeOrder } from "../shared/venues/extension-order.ts";
 import type { TxBox } from "../shared/sign-check-model.ts";
 
 export const EIP3_PATH = "m/44'/429'/0'/0/0";
+
+type Library = typeof import("ergo-lib-wasm-nodejs");
+const require = createRequire(import.meta.url);
+let lib: Library = require("ergo-lib-wasm-nodejs") as Library;
+
+/** Whether an error stopped the WASM code in the middle: a stack that ran out, memory out of bounds, a panic. */
+function trapped(error: unknown): boolean {
+  return error instanceof RangeError || (error instanceof Error && error.name === "RuntimeError");
+}
+
+/**
+ * Loads the library anew. A trap leaves its instance's memory half-written: from then on it fails every
+ * signature, a plain transfer too, until the process ends (2026-12-25: a V3 position's change ran the stack
+ * out, and the wallet could sign nothing after it).
+ */
+function renewLibrary(): void {
+  const file = require.resolve("ergo-lib-wasm-nodejs");
+  delete require.cache[file];
+  lib = require(file) as Library;
+}
 
 /** A free() that never throws: cleanup must not hide the real outcome. */
 function release(...items: ({ free(): void } | null | undefined)[]): void {
@@ -49,14 +61,14 @@ function release(...items: ({ free(): void } | null | undefined)[]): void {
 
 /** The address (mainnet P2PK) and the secret scalar of EIP-3 index 0 for a BIP39 seed. The caller zeroes `secret`. */
 export function deriveKey(seed: Uint8Array): { address: string; secret: Buffer } {
-  const master = ExtSecretKey.derive_master(seed);
-  const path = DerivationPath.from_string(EIP3_PATH);
+  const master = lib.ExtSecretKey.derive_master(seed);
+  const path = lib.DerivationPath.from_string(EIP3_PATH);
   let child: ExtSecretKey | null = null;
   try {
     child = master.derive(path);
     const pub = child.public_key();
     const address = pub.to_address();
-    const network = NetworkAddress.new(NetworkPrefix.Mainnet, address);
+    const network = lib.NetworkAddress.new(lib.NetworkPrefix.Mainnet, address);
     const text = network.to_base58();
     release(network, address, pub);
     const raw = child.secret_key_bytes();
@@ -101,6 +113,12 @@ export interface SignRequest {
   dataInputs: TxBox[];
   /** The last block headers, newest first (ErgoScan /api/v1/blocks/headers). */
   headers: unknown[];
+  /**
+   * The inputs this key signs, by index; without it every input is proven. The others go out with an empty
+   * proof, as the site's wallets leave a contract that asks no key: their scripts are not run here, and the
+   * node judges them.
+   */
+  only?: readonly number[];
 }
 
 /**
@@ -123,12 +141,12 @@ function libUnsigned(unsigned: SignRequest["unsigned"]): unknown {
 }
 
 function stateContext(headers: unknown[]): ErgoStateContext {
-  const newest = BlockHeader.from_json(JSON.stringify(headers[0]));
-  const pre = PreHeader.from_block_header(newest);
-  const all = BlockHeaders.from_json(headers);
-  const params = Parameters.default_parameters();
+  const newest = lib.BlockHeader.from_json(JSON.stringify(headers[0]));
+  const pre = lib.PreHeader.from_block_header(newest);
+  const all = lib.BlockHeaders.from_json(headers);
+  const params = lib.Parameters.default_parameters();
   try {
-    return new ErgoStateContext(pre, all, params);
+    return new lib.ErgoStateContext(pre, all, params);
   } finally {
     release(params, all, pre, newest);
   }
@@ -151,6 +169,9 @@ export function signWithKey(secret: Uint8Array, request: SignRequest): { text: s
   if (ids(request.unsigned.inputs).join() !== ids(request.inputs).join()) throw new Error("the input boxes are not the transaction's inputs");
   if (ids(request.unsigned.dataInputs ?? []).join() !== ids(request.dataInputs).join()) throw new Error("the data input boxes are not the transaction's data inputs");
   if (request.headers.length < 1 || request.headers.length > 10) throw new Error("the signing context needs 1 to 10 headers");
+  const all = request.inputs.map((_, index) => index);
+  const proven = request.only ? all.filter((index) => request.only?.includes(index)) : all;
+  if (proven.length === 0 || (request.only && proven.length !== request.only.length)) throw new Error("no such inputs to sign");
   const copy = Uint8Array.from(secret);
   let key: SecretKey | null = null;
   let keys: SecretKeys | null = null;
@@ -162,25 +183,25 @@ export function signWithKey(secret: Uint8Array, request: SignRequest): { text: s
   let signed: ReturnType<Wallet["sign_transaction"]> | null = null;
   try {
     try {
-      key = SecretKey.dlog_from_bytes(copy);
-      keys = new SecretKeys();
+      key = lib.SecretKey.dlog_from_bytes(copy);
+      keys = new lib.SecretKeys();
       keys.add(key);
-      wallet = Wallet.from_secrets(keys);
+      wallet = lib.Wallet.from_secrets(keys);
       ctx = stateContext(request.headers);
-      tx = UnsignedTransaction.from_json(JSON.stringify(libUnsigned(request.unsigned)));
-      boxes = ErgoBoxes.from_boxes_json(request.inputs.map(eip12Box));
-      data = ErgoBoxes.from_boxes_json(request.dataInputs.map(eip12Box));
-      signed = wallet.sign_transaction(ctx, tx, boxes, data);
+      tx = lib.UnsignedTransaction.from_json(JSON.stringify(libUnsigned(request.unsigned)));
+      boxes = lib.ErgoBoxes.from_boxes_json(request.inputs.map(eip12Box));
+      data = lib.ErgoBoxes.from_boxes_json(request.dataInputs.map(eip12Box));
+      signed = request.only ? signInputs(wallet, ctx, tx, boxes, data, proven, all.length) : wallet.sign_transaction(ctx, tx, boxes, data);
     } catch (error) {
       // The WASM build's own text names a script or a box, never a key; it is still cut short.
-      throw new Error(`the key could not sign this transaction (${plain(error)})`);
+      throw new Error(`the key could not sign this transaction (${told(error)})`);
     }
-    for (let index = 0; index < request.inputs.length; index += 1) {
+    for (const index of proven) {
       let ok = false;
       try {
-        ok = verify_tx_input_proof(index, ctx, signed, boxes, data);
+        ok = lib.verify_tx_input_proof(index, ctx, signed, boxes, data);
       } catch (error) {
-        throw new Error(`input ${index} does not verify after signing (${plain(error)})`);
+        throw new Error(`input ${index} does not verify after signing (${told(error)})`);
       }
       if (!ok) throw new Error(`input ${index} does not verify after signing`);
     }
@@ -194,6 +215,18 @@ export function signWithKey(secret: Uint8Array, request: SignRequest): { text: s
   }
 }
 
+/** The transaction with a proof of this wallet at each of `proven` and an empty one at every other input. */
+function signInputs(wallet: Wallet, ctx: ErgoStateContext, tx: UnsignedTransaction, boxes: ErgoBoxes, data: ErgoBoxes, proven: readonly number[], count: number): Transaction {
+  const proofs = Array.from({ length: count }, () => new Uint8Array(0));
+  for (const index of proven) {
+    const input = wallet.sign_tx_input(index, ctx, tx, boxes, data);
+    const result = input.spending_proof();
+    proofs[index] = Uint8Array.from(result.proof());
+    release(result, input);
+  }
+  return lib.Transaction.from_unsigned_tx(tx, proofs);
+}
+
 /**
  * The first box whose ErgoTree this WASM build cannot read (its script does not parse: a contract of a
  * newer ErgoTree version than the build knows, for one), with the build's words; null when it reads
@@ -204,16 +237,22 @@ export function unreadableTree(boxes: readonly { ergoTree: string }[]): { index:
   for (let index = 0; index < boxes.length; index += 1) {
     let tree: ErgoTree | null = null;
     try {
-      tree = ErgoTree.from_base16_bytes(String(boxes[index].ergoTree));
+      tree = lib.ErgoTree.from_base16_bytes(String(boxes[index].ergoTree));
       // One build parses the script when the tree loads, another only when it is first read: both are asked.
       tree.constants_len();
     } catch (error) {
-      return { index, reason: plain(error) };
+      return { index, reason: told(error) };
     } finally {
       release(tree);
     }
   }
   return null;
+}
+
+/** `plain`, and a library that trapped is loaded anew: the next signature starts clean. */
+function told(error: unknown): string {
+  if (trapped(error)) renewLibrary();
+  return plain(error);
 }
 
 /** A WASM error as one short line: no hex past 16 characters, nothing past 160. */
@@ -233,11 +272,11 @@ export function nodeTxId(unsigned: unknown): string {
   let tx: UnsignedTransaction | null = null;
   let id: ReturnType<UnsignedTransaction["id"]> | null = null;
   try {
-    tx = UnsignedTransaction.from_json(unsignedJsonInNodeOrder(libUnsigned(unsigned as SignRequest["unsigned"]) as { inputs: unknown[] }));
+    tx = lib.UnsignedTransaction.from_json(unsignedJsonInNodeOrder(libUnsigned(unsigned as SignRequest["unsigned"]) as { inputs: unknown[] }));
     id = tx.id();
     return id.to_str();
   } catch (error) {
-    throw new Error(`the transaction cannot be read (${plain(error)})`);
+    throw new Error(`the transaction cannot be read (${told(error)})`);
   } finally {
     release(id, tx);
   }
@@ -261,12 +300,12 @@ function reducedTxId(bytes: Uint8Array): string {
   let tx: UnsignedTransaction | null = null;
   let id: ReturnType<UnsignedTransaction["id"]> | null = null;
   try {
-    reduced = ReducedTransaction.sigma_parse_bytes(bytes);
+    reduced = lib.ReducedTransaction.sigma_parse_bytes(bytes);
     tx = reduced.unsigned_tx();
     id = tx.id();
     return id.to_str();
   } catch (error) {
-    throw new Error(`the reduced transaction cannot be read (${plain(error)})`);
+    throw new Error(`the reduced transaction cannot be read (${told(error)})`);
   } finally {
     release(id, tx, reduced);
   }
@@ -321,14 +360,14 @@ export function signReducedWithKey(secret: Uint8Array, request: { unsigned: unkn
   let address: ReturnType<SecretKey["get_address"]> | null = null;
   try {
     try {
-      key = SecretKey.dlog_from_bytes(copy);
-      keys = new SecretKeys();
+      key = lib.SecretKey.dlog_from_bytes(copy);
+      keys = new lib.SecretKeys();
       keys.add(key);
-      wallet = Wallet.from_secrets(keys);
-      reduced = ReducedTransaction.sigma_parse_bytes(request.reduced);
+      wallet = lib.Wallet.from_secrets(keys);
+      reduced = lib.ReducedTransaction.sigma_parse_bytes(request.reduced);
       signed = wallet.sign_reduced_transaction(reduced);
     } catch (error) {
-      throw new Error(`the key could not sign this transaction (${plain(error)})`);
+      throw new Error(`the key could not sign this transaction (${told(error)})`);
     }
     const signedId = signed.id();
     const sameId = signedId.to_str() === expected;
@@ -337,7 +376,7 @@ export function signReducedWithKey(secret: Uint8Array, request: { unsigned: unkn
     // The bytes every input's proof signs: the transaction with empty proofs (its id is their hash).
     const inputs = signed.inputs();
     const count = inputs.len();
-    empty = Transaction.from_unsigned_tx(reduced.unsigned_tx(), Array.from({ length: count }, () => new Uint8Array(0)));
+    empty = lib.Transaction.from_unsigned_tx(reduced.unsigned_tx(), Array.from({ length: count }, () => new Uint8Array(0)));
     const emptyId = empty.id();
     const sameBytes = emptyId.to_str() === expected;
     release(emptyId);
@@ -350,9 +389,9 @@ export function signReducedWithKey(secret: Uint8Array, request: { unsigned: unkn
         const proof = input.spending_proof();
         let ok = false;
         try {
-          ok = verify_signature(address, message, proof.proof());
+          ok = lib.verify_signature(address, message, proof.proof());
         } catch (error) {
-          throw new Error(`input ${index} does not verify after signing (${plain(error)})`);
+          throw new Error(`input ${index} does not verify after signing (${told(error)})`);
         } finally {
           release(proof, input);
         }

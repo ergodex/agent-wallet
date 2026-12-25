@@ -7,7 +7,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 
 /** The package's version, as package.json has it (test/package.test.ts keeps the two equal). */
-export const VERSION = "0.6.4";
+export const VERSION = "0.6.5";
 
 /** The hosted ErgoDEX MCP endpoint: it reads the market and builds unsigned transactions; it never sees a key. */
 export const DEFAULT_ENDPOINT = "https://mcp.ergodex.io";

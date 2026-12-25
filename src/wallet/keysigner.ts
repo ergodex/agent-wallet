@@ -32,7 +32,8 @@ export interface Prepared {
 
 export interface KeySigner {
   prepare(unsigned: unknown): Promise<Prepared>;
-  sign(unsigned: unknown, prepared: Prepared): Promise<string>;
+  /** `ownInputs`: only the wallet's own boxes are signed, the contracts beside them stay unproven (key.ts SignRequest.only). */
+  sign(unsigned: unknown, prepared: Prepared, ownInputs?: boolean): Promise<string>;
   /** Signs the reduced form (base64) of the checked `unsigned`, which this library cannot reduce itself. */
   signReduced(unsigned: unknown, reduced: string, prepared: Prepared): Promise<string>;
   /** Removes the password and anything that reads like a recovery phrase from a text that leaves the process. */
@@ -109,10 +110,12 @@ export function createKeySigner(config: AgentConfig, env: Record<string, string 
       const presend = scan ? await presendCheck(unsigned, scan, config.address, options.log) : { checked: 0, skipped: "no ErgoScan configured" };
       return { headers, headersFrom: from, presend };
     },
-    async sign(unsigned, prepared) {
+    async sign(unsigned, prepared, ownInputs) {
       const wallet = opened(unsigned);
       const tx = unsigned as { inputs: TxBox[]; dataInputs?: TxBox[]; outputs: unknown[] };
-      const text = withSecret(wallet.store, loadPassword(env), (secret) => signWithKey(secret, { unsigned: tx, inputs: tx.inputs.map(eip12Box), dataInputs: (tx.dataInputs ?? []).map(eip12Box), headers: prepared.headers }).text);
+      const tree = addressTree(config.address);
+      const only = ownInputs ? tx.inputs.flatMap((box, index) => (box.ergoTree === tree ? [index] : [])) : undefined;
+      const text = withSecret(wallet.store, loadPassword(env), (secret) => signWithKey(secret, { unsigned: tx, inputs: tx.inputs.map(eip12Box), dataInputs: (tx.dataInputs ?? []).map(eip12Box), headers: prepared.headers, only }).text);
       assertSameTx(unsigned, text);
       return text;
     },

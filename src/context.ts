@@ -35,7 +35,7 @@ export function createContext(env: Record<string, string | undefined> = process.
       sign: (unsigned, prepared, more) => {
         if (!prepared) throw new Error("the key signer signs only a prepared transaction");
         // A LithosDex V2 cancel comes with its reduced form: the key signs that (keysigner.ts signReduced).
-        return more?.reduced != null ? key.signReduced(unsigned, more.reduced, prepared as Prepared) : key.sign(unsigned, prepared as Prepared);
+        return more?.reduced != null ? key.signReduced(unsigned, more.reduced, prepared as Prepared) : key.sign(unsigned, prepared as Prepared, more?.ownInputs);
       },
       redact: (text) => key.redact(text),
       log: (line) => write(JSON.parse(key.redact(JSON.stringify(line))) as Record<string, unknown>),

@@ -2,6 +2,21 @@
 
 Releases that change what the wallet checks before a signature say so under **Checks**.
 
+## 0.6.5 (2026-12-25)
+
+- `v3_collect`, `v3_adjust` and `v3_close` work with the wallet's own key. Before, the signer also ran the
+  position's contract and stopped there ("Maximum call stack size exceeded", "memory access out of bounds"),
+  so a position opened by the wallet could be changed only with another wallet. Nothing was sent and no funds
+  were at risk.
+- After such a stop the wallet signs the next transaction as usual. Before, it could sign nothing until it was
+  started again.
+
+**Checks**
+
+- In these three actions the wallet signs its own boxes and leaves the position's contract to the node, as
+  browser wallets do. What the transaction may do is checked here as before: the position it spends, its new
+  amounts, and everything that leaves the wallet.
+
 ## 0.6.4 (2026-12-25)
 
 - When the endpoint answers that too many requests came in a minute and names a wait of up to 25 seconds,
