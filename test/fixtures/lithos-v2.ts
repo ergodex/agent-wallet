@@ -15,7 +15,7 @@ import { parseExact, scanBoxOf, type ErgoScan, type ScanBox } from "../../src/wa
 import { eip12Box } from "../../src/wallet/key.ts";
 import { base58Encode, blake2b } from "../../src/shared/hash.ts";
 import { ERG_ID, type TxBox } from "../../src/shared/sign-check-model.ts";
-import { atOrderFee } from "./order-fee.ts";
+import { atMinFee } from "./min-fee.ts";
 import { decodeCollLong } from "../../src/shared/venues/lithos-v2-orders/codec.ts";
 import { decodeLd2Order, type Ld2LimitOrder, type Ld2SwapOrder, type Ld2TwapOrder } from "../../src/shared/venues/lithos-v2-orders/orders.ts";
 import { decodeLd2FullRange } from "../../src/shared/venues/lithos-v2-orders/venues.ts";
@@ -60,7 +60,7 @@ export const LITHOS = { lastSettlementHeight: HEIGHT - 4, settledYet: true, bloc
 
 export const placement = (kind: "swap" | "twap" | "limit") => {
   const { unsigned, orderBox } = BUILT.placements[kind] as { unsigned: { inputs: TxBox[]; dataInputs: TxBox[]; outputs: TxBox[] }; orderBox: TxBox };
-  return { unsigned: atOrderFee(unsigned, OWNER_TREE), orderBox: structuredClone(orderBox) };
+  return { unsigned: atMinFee(unsigned, OWNER_TREE), orderBox: structuredClone(orderBox) };
 };
 export const SWAP = decodeLd2Order(BUILT.placements.swap.orderBox) as Ld2SwapOrder;
 export const TWAP = decodeLd2Order(BUILT.placements.twap.orderBox) as Ld2TwapOrder;
@@ -175,8 +175,8 @@ export function setTerm(box: TxBox, index: number, value: bigint): void {
 
 export const CANCELS = ["swap", "twap", "limit", "chainHop0", "chainHop1", "chainHop1Funded"] as const;
 export const cancelOf = (kind: (typeof CANCELS)[number]) => structuredClone(BUILT.cancels[kind]) as { unsigned: { inputs: (TxBox & { extension?: Record<string, string> })[]; dataInputs: TxBox[]; outputs: TxBox[] }; orderBox: TxBox };
-/** The same cancel as the API makes it today (order-fee.ts). */
-export const cancelToday = (kind: (typeof CANCELS)[number]) => atOrderFee(cancelOf(kind).unsigned, OWNER_TREE);
+/** The same cancel as the API makes it today (min-fee.ts). */
+export const cancelToday = (kind: (typeof CANCELS)[number]) => atMinFee(cancelOf(kind).unsigned, OWNER_TREE);
 export const cancelAnswer = (kind: (typeof CANCELS)[number], more: Record<string, unknown> = {}) => {
   const { orderBox } = cancelOf(kind);
   const unsigned = cancelToday(kind);

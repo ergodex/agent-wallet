@@ -75,7 +75,7 @@ ergodex-agent-wallet wallet export
 ```
 
 **3. Fund it** with a little ERG from your own wallet: a few ERG is plenty to try it. Each
-swap costs 0.002 ERG in network fees, an order or a cancel 0.001 ERG.
+transaction costs 0.001 ERG in network fees.
 
 **4. Connect your AI app**
 

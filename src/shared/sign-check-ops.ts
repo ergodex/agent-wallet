@@ -18,8 +18,8 @@ import { amountOf, boxIdOf, ERG_ID, holdings, type TxBox, type UnsignedTx } from
 
 /* ---------------- Costs the builders add, in nanoERG ---------------- */
 
-/** The miner fee of a build that is asked for without one: the pool and V3 builders' default. */
-export const API_MINER_FEE = 1_100_000n;
+/** The miner fee of a build that is asked for without one: the network's minimum. */
+export const API_MINER_FEE = 1_000_000n;
 
 /** The standard miner-fee contract every Ergo transaction pays its fee to. */
 export const MINER_FEE_TREE =

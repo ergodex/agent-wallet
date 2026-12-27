@@ -33,6 +33,7 @@ import { base58Encode, blake2b } from "../src/shared/hash.ts";
 import { addressTree, boxIdOf, ERG_ID, type TxBox } from "../src/shared/sign-check-model.ts";
 import { MINER_FEE_TREE } from "../src/shared/sign-check-ops.ts";
 import { CLI, CLI_FLAGS, fixturePath } from "./paths.ts";
+import { atMinFee } from "./fixtures/min-fee.ts";
 
 
 /* ---------------- Throwaway directories, deleted after the run ---------------- */
@@ -133,6 +134,7 @@ function rekey(label: string, tree: string): Fixture {
     input.boxId = boxIdOf(input) as string;
   }
   for (const output of f.unsigned.outputs) if (output.ergoTree === FIXTURE_WALLET) output.ergoTree = tree;
+  f.unsigned = atMinFee(f.unsigned, tree);
   return f;
 }
 
@@ -689,8 +691,8 @@ function walletSwap(b: VenueBuild, tree: string): { kind: string; quote: VenueBu
   const protocolFee = spend - (venueOut - venueIn);
   const receiver = String(b.dataInputs.find((box) => box.assets?.[0]?.tokenId === CL_CONFIG_NFT)?.additionalRegisters?.R4 ?? "").slice(4);
   const fees = protocolFee > 0n ? [{ value: protocolFee.toString(), ergoTree: receiver, creationHeight: 1_940_000, assets: [], additionalRegisters: {} }] : [];
-  const payout = { value: (BigInt(wallet.value) - spend - 2_000_000n).toString(), ergoTree: tree, creationHeight: 1_940_000, assets: [{ tokenId: b.quote.assetOut, amount: b.quote.amountOutRaw }], additionalRegisters: {} };
-  const miner = { value: "2000000", ergoTree: MINER_FEE_TREE, creationHeight: 1_940_000, assets: [], additionalRegisters: {} };
+  const payout = { value: (BigInt(wallet.value) - spend - 1_000_000n).toString(), ergoTree: tree, creationHeight: 1_940_000, assets: [{ tokenId: b.quote.assetOut, amount: b.quote.amountOutRaw }], additionalRegisters: {} };
+  const miner = { value: "1000000", ergoTree: MINER_FEE_TREE, creationHeight: 1_940_000, assets: [], additionalRegisters: {} };
   return { kind: "swap", quote: b.quote, unsigned: { inputs: [...b.inputs, wallet], dataInputs: b.dataInputs, outputs: [...b.successors, ...fees, payout, miner] } };
 }
 
@@ -729,7 +731,7 @@ function signableSwap(label: string, tree: string) {
     return box;
   });
   const outputs = whole.outputs.map((box) => (box.ergoTree === "WALLET" ? { ...box, ergoTree: tree } : box));
-  return { kind: "swap", quote: venueBuild(label).quote, unsigned: { inputs, dataInputs: whole.dataInputs, outputs } };
+  return { kind: "swap", quote: venueBuild(label).quote, unsigned: atMinFee({ inputs, dataInputs: whole.dataInputs, outputs }, tree) };
 }
 
 test("live: real Lithos and V3 routes sign and are sent; a route through a contract the key's library cannot read is refused before limits and signing", async () => {
@@ -1054,7 +1056,7 @@ test("sweep: everything to the owner address fixed at creation, signed and verif
   const deps = { remote: fakeRemote({ get_block_headers: { headers: HEADERS } }, calls), scan: fakeScan(boxes, calls), now: () => NOW };
   const prepared = await prepareSweep(opened.policy, deps);
   assert.equal(prepared.plan.nanoErg, 2_000_000_000n);
-  assert.deepEqual(prepared.plan.unsigned.outputs.map((box) => [box.ergoTree === addressTree(owner.address), box.value, box.assets.length]), [[true, "1998000000", 1], [false, "2000000", 0]]);
+  assert.deepEqual(prepared.plan.unsigned.outputs.map((box) => [box.ergoTree === addressTree(owner.address), box.value, box.assets.length]), [[true, "1999000000", 1], [false, "1000000", 0]]);
   const sent = await executeSweep(opened.store, PASSWORD, opened.policy, prepared, deps);
   assert.equal(sent.via, "ergoscan");
   assert.match(sent.txId, /^[0-9a-f]{64}$/);
@@ -1439,6 +1441,7 @@ test("live: a V3 position is collected, changed and closed with the wallet's own
       input.boxId = boxIdOf(input) as string;
     }
     for (const output of f.unsigned.outputs) if (output.ergoTree === owner) output.ergoTree = w.tree;
+    f.unsigned = atMinFee(f.unsigned, w.tree);
     const height = Math.max(...f.unsigned.outputs.map((box) => Number(box.creationHeight)));
     const answers = { ...liveAnswers(null), [`build_${action}`]: { unsigned: f.unsigned, positionId }, list_v3_positions: { positions: [{ positionId, tokenX: { id: xId }, tokenY: { id: yId } }] }, get_block_headers: { headers: headersAt(height + 1) } };
     const made = keyContext(w, answers, f.unsigned.inputs);

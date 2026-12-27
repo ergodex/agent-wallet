@@ -203,7 +203,7 @@ async function wallet(argv: string[]): Promise<void> {
     const deps = { remote, scan, log: (line: Record<string, unknown>) => note(JSON.stringify(line)) };
     const prepared = await prepareSweep(opened.policy, deps);
     const { plan } = prepared;
-    note(`Sweep: ${plan.boxes} boxes, ${Number(plan.nanoErg) / 1e9} ERG (less the 0.002 ERG network fee) and ${plan.tokens} tokens to ${plan.to}.`);
+    note(`Sweep: ${plan.boxes} boxes, ${Number(plan.nanoErg) / 1e9} ERG (less the 0.001 ERG network fee) and ${plan.tokens} tokens to ${plan.to}.`);
     if ((await ask(`Type SWEEP ${plan.to.slice(-6)} to sign and send it: `)) !== `SWEEP ${plan.to.slice(-6)}`) throw new WalletError("not swept");
     const sent = await executeSweep(opened.store, credentialPassword(process.env) ?? (await askHidden("Keystore password: ")), opened.policy, prepared, deps);
     out(`sent: ${sent.txId} (relayed by ${sent.via})`);

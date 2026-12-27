@@ -91,11 +91,8 @@ export interface ActionTool {
 
 type Args = Record<string, unknown>;
 const HEX64 = /^[0-9a-f]{64}$/;
-const SWAP_MINER_FEE = 2_000_000n;
-/** An order and a cancel: the minimum. An order waits for its executor anyway. */
-const ORDER_MINER_FEE = 1_000_000n;
-/** A V3 position's create, collect, change and close. */
-const POSITION_MINER_FEE = 2_000_000n;
+/** Every transaction the wallet asks for pays the network's minimum. */
+const MINER_FEE = 1_000_000n;
 /**
  * The shortest interval a DCA plan can have at all (shared/dca.ts, the executor's floor). The
  * endpoint's own minimum for a new plan may be higher (an hour by default) and it refuses less.
@@ -705,7 +702,7 @@ async function ld2Placed(ctx: ActionContext, built: any, asked: Ld2Asked): Promi
 
   let shown: Parameters<typeof lithosV2OrderRule>[0];
   let floor: { amountIn: bigint; minOut: bigint } | null = null;
-  const base = { owner: ctx.config.address, assetIn: asked.sell, assetOut: asked.buy, feeErg: fee, maxDropBps: LD2_DEFAULTS.maxDropBps, venues: venueIds, minerFee: ORDER_MINER_FEE };
+  const base = { owner: ctx.config.address, assetIn: asked.sell, assetOut: asked.buy, feeErg: fee, maxDropBps: LD2_DEFAULTS.maxDropBps, venues: venueIds, minerFee: MINER_FEE };
   const extra: Record<string, unknown> = { orderBoxId, expiryHeight: order.expiryHeight, executionFeeErgPerFill: fee.toString(), venues: venueIds };
   if (asked.kind === "swap" && order.kind === "swap") {
     const quoted = digitsOf(view.minOutRaw, "minimum");
@@ -800,7 +797,7 @@ async function ld2Cancel(ctx: ActionContext, boxId: string, built: any): Promise
   const mine = new Set(ownTrees(ctx.config));
   if (tx.inputs.some((input) => input !== order && !mine.has(input.ergoTree))) throw new PolicyRefusal("nothing was signed: the order is not the only box it spends that is not the wallet's");
   if (String(built?.exitFeeRaw ?? "0") !== info.exitFee.toString()) throw new PolicyRefusal("nothing was signed: the exit fee the cancel names is not the order's own");
-  const net = flows(ctx, tx, lithosV2CancelRule(boxId, ORDER_MINER_FEE), "the cancel");
+  const net = flows(ctx, tx, lithosV2CancelRule(boxId, MINER_FEE), "the cancel");
   const extra: Record<string, unknown> = { venue: "lithos-v2", exitFeeRaw: info.exitFee.toString() };
   let reduced: string | undefined;
   if (ctx.config.signer === "key") {
@@ -954,7 +951,7 @@ export const ACTION_TOOLS: readonly ActionTool[] = [
       preflightErg(ctx, sell, amount);
       const request: Args = { sell, buy, amount: amount.toString(), slippageBps, ...(args.minOutRaw ? { minOutRaw: String(args.minOutRaw) } : {}) };
       if (args.ergopay === true) return viaErgoPay(ctx, "build_swap", request);
-      const built = await ctx.remote.call("build_swap", { ...request, ...wallet(ctx.config), minerFee: Number(SWAP_MINER_FEE) });
+      const built = await ctx.remote.call("build_swap", { ...request, ...wallet(ctx.config), minerFee: Number(MINER_FEE) });
       const quote = built?.quote ?? {};
       if (ctx.config.signer === "key") refuseUnreadable(ctx, built?.unsigned, quote.legs);
       if (!same(quote.assetIn, sell) || !same(quote.assetOut, buy) || !same(quote.amountInRaw, amount) || !/^\d+$/.test(String(quote.minOutRaw)) || !/^\d+$/.test(String(quote.amountOutRaw))) {
@@ -979,17 +976,17 @@ export const ACTION_TOOLS: readonly ActionTool[] = [
         ownTrees: ownTrees(ctx.config),
         spend: { assetId: sell, amount },
         receive: { assetId: buy, min },
-        minerFee: SWAP_MINER_FEE,
+        minerFee: MINER_FEE,
         ergExtra,
       });
       if (!result.ok) throw new PolicyRefusal(`nothing was signed: the transaction does not match the quote (${result.reason})`);
-      const stranger = swapOutputsRefusal(built.unsigned, new Set(ownTrees(ctx.config)), SWAP_MINER_FEE, legs.some((leg) => leg.venueId === "machina-v1"), ctx.config.pools);
+      const stranger = swapOutputsRefusal(built.unsigned, new Set(ownTrees(ctx.config)), MINER_FEE, legs.some((leg) => leg.venueId === "machina-v1"), ctx.config.pools);
       if (stranger) throw new PolicyRefusal(`nothing was signed: ${stranger}`);
       // Each leg against the venue box this transaction spends and the data inputs its contract reads (wallet/checks.ts).
       const spent = built.unsigned as { inputs?: Box[]; dataInputs?: Box[] };
       const price = own(() => checkSwapPrice({ assetIn: sell, assetOut: buy, amountInRaw: quote.amountInRaw, legs: quote.legs }, spent.inputs as never, ctx.config.maxSlippageBps, ctx.config.uncheckedVenues, (Array.isArray(spent.dataInputs) ? spent.dataInputs : []) as never));
       // What the pools pay has to arrive in this wallet, not only leave the pools.
-      own(() => checkReceived(price, (result.net.get(buy) ?? 0n) + (buy === ERG_ID ? SWAP_MINER_FEE + ergExtra : 0n), ctx.config.maxSlippageBps));
+      own(() => checkReceived(price, (result.net.get(buy) ?? 0n) + (buy === ERG_ID ? MINER_FEE + ergExtra : 0n), ctx.config.maxSlippageBps));
       return finish(ctx, { kind: "swap", summary: `swap ${amount} of ${sell.slice(0, 8)} for at least ${min} of ${buy.slice(0, 8)}`, unsigned: built.unsigned, net: result.net, ...venuesOf(price, buy), extra: { amountOutRaw: String(out), minOutRaw: String(min), priceImpactBps: impact, venues: legs.map((leg) => leg.venueId), priceCheck: price.legs } });
     },
   },
@@ -1013,7 +1010,7 @@ export const ACTION_TOOLS: readonly ActionTool[] = [
       if (args.ergopay === true) return viaErgoPay(ctx, "build_limit_order", request);
       preflightErg(ctx, sell, amount);
       if (ctx.config.signer === "key") await limitAgainstMarket(ctx, sell, buy, amount, price);
-      const built = await ctx.remote.call("build_limit_order", { ...request, ...wallet(ctx.config), minerFee: Number(ORDER_MINER_FEE) });
+      const built = await ctx.remote.call("build_limit_order", { ...request, ...wallet(ctx.config), minerFee: Number(MINER_FEE) });
       const net = flows(ctx, built.unsigned, v3OrderRule({
         owner: ctx.config.address,
         givenId: sell,
@@ -1023,7 +1020,7 @@ export const ACTION_TOOLS: readonly ActionTool[] = [
         priceRule: "exact",
         expiryBlocks: limitExpiryBlocks(expiryBlocks),
         executors: LIMIT_EXECUTORS,
-        minerFee: ORDER_MINER_FEE,
+        minerFee: MINER_FEE,
         ergExtra: orderSignErg(sell),
       }), "the order");
       return finish(ctx, { kind: "limit", summary: `limit: sell ${amount} of ${sell.slice(0, 8)} for ${buy.slice(0, 8)} at ${limitText}`, unsigned: built.unsigned, net, spends: [], extra: { orderId: built.orderId ?? null } });
@@ -1044,7 +1041,7 @@ export const ACTION_TOOLS: readonly ActionTool[] = [
       if (args.ergopay === true) return viaErgoPay(ctx, "build_cancel_order", { boxId, ...(venue === "lithos-v2" ? { venue } : {}) });
       // The agent's own key signs a V2 cancel only in the reduced form the V2 route makes on request (key.ts reducedOf).
       const v2 = { venue: "lithos-v2", ...(ctx.config.signer === "key" ? { reduced: true } : {}) };
-      const ask = (lithosV2: boolean) => ctx.remote.call("build_cancel_order", { boxId, ...(lithosV2 ? v2 : {}), ...wallet(ctx.config), minerFee: Number(ORDER_MINER_FEE) });
+      const ask = (lithosV2: boolean) => ctx.remote.call("build_cancel_order", { boxId, ...(lithosV2 ? v2 : {}), ...wallet(ctx.config), minerFee: Number(MINER_FEE) });
       let built = await ask(venue === "lithos-v2");
       if (ld2OrderInput(built?.unsigned, boxId)) {
         // Found by auto: built once more by the V2 route, for the reduced form the key signs.
@@ -1052,7 +1049,7 @@ export const ACTION_TOOLS: readonly ActionTool[] = [
         return ld2Cancel(ctx, boxId, built);
       }
       if (venue === "lithos-v2") throw new PolicyRefusal("nothing was signed: the box is not a LithosDex V2 order");
-      const net = flows(ctx, built.unsigned, cancelRule(boxId, ORDER_MINER_FEE), "the cancel");
+      const net = flows(ctx, built.unsigned, cancelRule(boxId, MINER_FEE), "the cancel");
       return finish(ctx, { kind: "cancel", summary: `cancel order ${boxId.slice(0, 8)}`, unsigned: built.unsigned, net, spends: { cancels: boxId } });
     },
   },
@@ -1076,7 +1073,7 @@ export const ACTION_TOOLS: readonly ActionTool[] = [
       const cond = planConditions(args, intervalBlocks, parts);
       const request: Args = { sell, buy, amount: amount.toString(), parts, intervalBlocks, capBps, ...(cond ? { conditions: conditionsJson(cond.conditions), priceOf: cond.base, waitBlocks: cond.waitBlocks } : {}) };
       if (args.ergopay === true) return viaErgoPay(ctx, "build_dca_plan", request);
-      const built = await ctx.remote.call("build_dca_plan", { ...request, ...wallet(ctx.config), minerFee: Number(ORDER_MINER_FEE) });
+      const built = await ctx.remote.call("build_dca_plan", { ...request, ...wallet(ctx.config), minerFee: Number(MINER_FEE) });
       const quote = built?.quote ?? {};
       if (!same(quote.assetIn, sell) || !same(quote.assetOut, buy) || !same(quote.amountInRaw, amount) || quote.parts !== parts || quote.intervalBlocks !== intervalBlocks
         || !/^[1-9]\d*$/.test(String(quote.priceNum)) || !/^[1-9]\d*$/.test(String(quote.priceDenom)) || !/^\d+$/.test(String(quote.partOutRaw))) {
@@ -1100,7 +1097,7 @@ export const ACTION_TOOLS: readonly ActionTool[] = [
         executors: OUR_EXECUTORS,
         // The register is written here from what was asked and must be the one in the order.
         ...(cond ? { conditional: { parts, longs: (start: number) => condLongs({ start, interval: intervalBlocks, parts, total: amount, base: cond.base, conditions: cond.conditions }) } } : { schedule: { intervalBlocks, parts } }),
-        minerFee: ORDER_MINER_FEE,
+        minerFee: MINER_FEE,
         ergExtra: orderSignErg(sell, parts),
       }), "the plan");
       return finish(ctx, { kind: "dca", summary: `DCA: ${amount} of ${sell.slice(0, 8)} into ${buy.slice(0, 8)}, ${parts} parts every ${intervalBlocks} blocks${cond ? `, only while ${cond.conditions.map(conditionShort).join(" and ")}` : ""}`, unsigned: built.unsigned, net, spends: [], extra: { orderId: built.orderId ?? null, partRaw: String(part), executorFeeRaw: quote.feeRaw ?? null, planDays: Number((expiryBlocks / 720).toFixed(2)), ...(Array.isArray(quote.tellTheOwner) ? { tellTheOwner: quote.tellTheOwner.filter((line: unknown) => typeof line === "string").slice(0, 16) } : {}) } });
@@ -1125,7 +1122,7 @@ export const ACTION_TOOLS: readonly ActionTool[] = [
       preflightErg(ctx, sell, amount);
       const request: Args = { sell, buy, amount: amount.toString(), stop: asked.stopText, expiryBlocks, slippageBps, ...(asked.tpText ? { takeProfit: asked.tpText } : {}) };
       if (args.ergopay === true) return viaErgoPay(ctx, "build_stop_order", request);
-      const built = await ctx.remote.call("build_stop_order", { ...request, ...wallet(ctx.config), minerFee: Number(ORDER_MINER_FEE) });
+      const built = await ctx.remote.call("build_stop_order", { ...request, ...wallet(ctx.config), minerFee: Number(MINER_FEE) });
       const quote = built?.quote ?? {};
       const { stop, floor, tp } = readStop(quote, { sell, buy, amount, asked });
       const net = flows(ctx, built.unsigned, v3OrderRule({
@@ -1138,7 +1135,7 @@ export const ACTION_TOOLS: readonly ActionTool[] = [
         expiryBlocks: limitExpiryBlocks(expiryBlocks),
         executors: OUR_EXECUTORS,
         protect: { stop, tp, confirmBlocks: quote.confirmBlocks },
-        minerFee: ORDER_MINER_FEE,
+        minerFee: MINER_FEE,
         ergExtra: orderSignErg(sell),
       }), "the stop");
       return finish(ctx, { kind: "stop", summary: `stop: sell ${amount} of ${sell.slice(0, 8)} at ${quote.stopPrice}, floor ${quote.floorPrice}`, unsigned: built.unsigned, net, spends: [], extra: { orderId: built.orderId ?? null, stopPrice: quote.stopPrice, floorPrice: quote.floorPrice, takeProfitPrice: quote.tpPrice ?? null, slippageBps } });
@@ -1166,7 +1163,7 @@ export const ACTION_TOOLS: readonly ActionTool[] = [
       preflightErg(ctx, sell, amount);
       const request: Args = { sell, buy, amount: amount.toString(), stop: asked.stopText, stopSlippageBps: asked.slippageBps, expiryBlocks, ...(asked.tpText ? { takeProfit: asked.tpText } : {}), ...(least != null ? { minOutRaw: least.toString() } : {}) };
       if (args.ergopay === true) return viaErgoPay(ctx, "build_protected_buy", request);
-      const built = await ctx.remote.call("build_protected_buy", { ...request, ...wallet(ctx.config), minerFee: Number(SWAP_MINER_FEE) });
+      const built = await ctx.remote.call("build_protected_buy", { ...request, ...wallet(ctx.config), minerFee: Number(MINER_FEE) });
       const quote = built?.quote ?? {};
       const legs: { venueId?: unknown; amountInRaw?: unknown; amountOutRaw?: unknown; priceImpactBps?: unknown }[] = Array.isArray(quote.legs) ? quote.legs : [];
       if (ctx.config.signer === "key") refuseUnreadable(ctx, built?.unsigned, legs);
@@ -1190,7 +1187,7 @@ export const ACTION_TOOLS: readonly ActionTool[] = [
           expiryBlocks: limitExpiryBlocks(expiryBlocks),
           executors: OUR_EXECUTORS,
           protect: { stop, tp, confirmBlocks: guard.confirmBlocks },
-          minerFee: SWAP_MINER_FEE,
+          minerFee: MINER_FEE,
           ergExtra: orderSignErg(buy),
         },
         paid: { assetId: sell, amount },
@@ -1198,7 +1195,7 @@ export const ACTION_TOOLS: readonly ActionTool[] = [
       }), "the protected buy");
       // Besides the wallet and its order: the venues of the route and one network fee, nobody else.
       const orderTree = v3OrderTree(addressTree(ctx.config.address) ?? "");
-      const stranger = swapOutputsRefusal(built.unsigned, new Set([...ownTrees(ctx.config), ...(orderTree ? [orderTree] : [])]), SWAP_MINER_FEE, legs.some((leg) => leg.venueId === "machina-v1"), ctx.config.pools);
+      const stranger = swapOutputsRefusal(built.unsigned, new Set([...ownTrees(ctx.config), ...(orderTree ? [orderTree] : [])]), MINER_FEE, legs.some((leg) => leg.venueId === "machina-v1"), ctx.config.pools);
       if (stranger) throw new PolicyRefusal(`nothing was signed: ${stranger}`);
       const spent = built.unsigned as { inputs?: Box[]; dataInputs?: Box[] };
       const price = own(() => checkSwapPrice({ assetIn: sell, assetOut: buy, amountInRaw: quote.amountInRaw, legs: quote.legs }, spent.inputs as never, ctx.config.maxSlippageBps, ctx.config.uncheckedVenues, (Array.isArray(spent.dataInputs) ? spent.dataInputs : []) as never));
@@ -1222,7 +1219,7 @@ export const ACTION_TOOLS: readonly ActionTool[] = [
       preflightErg(ctx, sell, amount);
       const request: Args = { sell, buy, amount: amount.toString(), slippageBps };
       if (args.ergopay === true) return viaErgoPay(ctx, "build_smart_order", request);
-      const built = await ctx.remote.call("build_smart_order", { ...request, ...wallet(ctx.config), minerFee: Number(ORDER_MINER_FEE) });
+      const built = await ctx.remote.call("build_smart_order", { ...request, ...wallet(ctx.config), minerFee: Number(MINER_FEE) });
       const offer = built?.offer ?? {};
       if (!/^[1-9]\d*$/.test(String(offer.minOutRaw)) || !Number.isInteger(offer.expiryBlocks) || !same(built?.order?.sell, sell) || !same(built?.order?.buy, buy) || !same(built?.order?.amountRaw, amount)) {
         throw new PolicyRefusal("nothing was signed: the offer is not for this request");
@@ -1239,7 +1236,7 @@ export const ACTION_TOOLS: readonly ActionTool[] = [
         priceRule: "atLeast",
         expiryBlocks: offer.expiryBlocks,
         executors: OUR_EXECUTORS,
-        minerFee: ORDER_MINER_FEE,
+        minerFee: MINER_FEE,
         ergExtra: orderSignErg(sell),
       }), "the order");
       return finish(ctx, { kind: "smart", summary: `smart order: sell ${amount} of ${sell.slice(0, 8)} for at least ${offer.minOutRaw} of ${buy.slice(0, 8)}`, unsigned: built.unsigned, net, spends: [], extra: { orderId: built.orderId ?? null, minOutRaw: String(offer.minOutRaw) } });
@@ -1262,7 +1259,7 @@ export const ACTION_TOOLS: readonly ActionTool[] = [
       preflightErg(ctx, sell, amount);
       const request: Args = { sell, buy, amount: amount.toString(), slippageBps, expiryBlocks, publicAfterBlocks, ...(minOutRaw != null ? { minOutRaw: minOutRaw.toString() } : {}) };
       if (args.ergopay === true) return viaErgoPay(ctx, "build_lithos_order", request);
-      const built = await ctx.remote.call("build_lithos_order", { ...request, ...wallet(ctx.config), minerFee: Number(ORDER_MINER_FEE) });
+      const built = await ctx.remote.call("build_lithos_order", { ...request, ...wallet(ctx.config), minerFee: Number(MINER_FEE) });
       return ld2Placed(ctx, built, { kind: "swap", sell, buy, amount, expiryBlocks, slippageBps, minOutRaw, publicAfterBlocks });
     },
   },
@@ -1287,7 +1284,7 @@ export const ACTION_TOOLS: readonly ActionTool[] = [
       preflightErg(ctx, sell, amount);
       const request: Args = { sell, buy, amount: amount.toString(), chunks, intervalBlocks, slippageBps, expiryBlocks, ...(minOutRaw != null ? { minOutRaw: minOutRaw.toString() } : {}) };
       if (args.ergopay === true) return viaErgoPay(ctx, "build_lithos_twap", request);
-      const built = await ctx.remote.call("build_lithos_twap", { ...request, ...wallet(ctx.config), minerFee: Number(ORDER_MINER_FEE) });
+      const built = await ctx.remote.call("build_lithos_twap", { ...request, ...wallet(ctx.config), minerFee: Number(MINER_FEE) });
       return ld2Placed(ctx, built, { kind: "twap", sell, buy, amount, expiryBlocks, slippageBps, minOutRaw, chunks, intervalBlocks });
     },
   },
@@ -1314,7 +1311,7 @@ export const ACTION_TOOLS: readonly ActionTool[] = [
       if (args.ergopay === true) return viaErgoPay(ctx, "build_lithos_limit", request);
       preflightErg(ctx, sell, amount);
       if (ctx.config.signer === "key") await limitAgainstMarket(ctx, sell, buy, amount, ratio);
-      const built = await ctx.remote.call("build_lithos_limit", { ...request, ...wallet(ctx.config), minerFee: Number(ORDER_MINER_FEE) });
+      const built = await ctx.remote.call("build_lithos_limit", { ...request, ...wallet(ctx.config), minerFee: Number(MINER_FEE) });
       return ld2Placed(ctx, built, { kind: "limit", sell, buy, amount, expiryBlocks, price, floor, maxFills, intervalBlocks });
     },
   },
@@ -1374,8 +1371,8 @@ export const ACTION_TOOLS: readonly ActionTool[] = [
       // The side that was named is the amount that was named; the other one is the plan's and is capped by the limits below.
       if (!same(plan?.tokenX, tokenX) || !same(plan?.tokenY, tokenY) || plan?.feePpm !== feePpm || (side === "x" ? shown.x : shown.y) !== named) throw new PolicyRefusal("nothing was signed: the position plan is not for this request");
       rangeAsAsked(shown, range, ctx.config.tokens.get(tokenX) as number, ctx.config.tokens.get(tokenY) as number);
-      const built = await ctx.remote.call("build_v3_position", { ...range, expect: { x: shown.x.toString(), y: shown.y.toString() }, ...wallet(ctx.config), minerFee: Number(POSITION_MINER_FEE) });
-      const net = flows(ctx, built.unsigned, clCreateRule(shown, POSITION_MINER_FEE), "the position");
+      const built = await ctx.remote.call("build_v3_position", { ...range, expect: { x: shown.x.toString(), y: shown.y.toString() }, ...wallet(ctx.config), minerFee: Number(MINER_FEE) });
+      const net = flows(ctx, built.unsigned, clCreateRule(shown, MINER_FEE), "the position");
       return finish(ctx, { kind: "pool", summary: `V3 position ${tokenX.slice(0, 8)}/${tokenY.slice(0, 8)}, range ${String(range.priceLower)} to ${String(range.priceUpper)}`, unsigned: built.unsigned, net, spends: [], extra: { positionId: built.positionId ?? null, priceCurrent: plan.priceCurrent ?? null, xRaw: shown.x.toString(), yRaw: shown.y.toString() } });
     },
   },
@@ -1436,9 +1433,9 @@ export const ACTION_TOOLS: readonly ActionTool[] = [
       const positionId = positionIdOf(args);
       await ownPosition(ctx, positionId);
       if (args.ergopay === true) return viaErgoPay(ctx, "build_v3_collect", { positionId });
-      const built = await ctx.remote.call("build_v3_collect", { positionId, ...wallet(ctx.config), minerFee: Number(POSITION_MINER_FEE) });
+      const built = await ctx.remote.call("build_v3_collect", { positionId, ...wallet(ctx.config), minerFee: Number(MINER_FEE) });
       const { boxId } = ownPositionBox(ctx, built?.unsigned, positionId);
-      const net = flows(ctx, built.unsigned, clChangeRule(positionId, POSITION_MINER_FEE), "the fee collection");
+      const net = flows(ctx, built.unsigned, clChangeRule(positionId, MINER_FEE), "the fee collection");
       return finish(ctx, { kind: "pool", summary: `collect the fees of V3 position ${positionId.slice(0, 8)}`, unsigned: built.unsigned, net, spends: [boxId], ownInputs: true });
     },
   },
@@ -1461,10 +1458,10 @@ export const ACTION_TOOLS: readonly ActionTool[] = [
       if (change.action === "add" && change.side === "x" && row.xId === ERG_ID) preflightErg(ctx, ERG_ID, change.amount);
       const request: Args = { positionId, [given[0]]: change.action === "remove" ? change.percent : change.amount.toString() };
       if (args.ergopay === true) return viaErgoPay(ctx, "build_v3_adjust", request);
-      const built = await ctx.remote.call("build_v3_adjust", { ...request, ...wallet(ctx.config), minerFee: Number(POSITION_MINER_FEE) });
+      const built = await ctx.remote.call("build_v3_adjust", { ...request, ...wallet(ctx.config), minerFee: Number(MINER_FEE) });
       const { read, boxId } = ownPositionBox(ctx, built?.unsigned, positionId);
       const next = adjustedReserves(read, change);
-      const net = flows(ctx, built.unsigned, clChangeRule(positionId, POSITION_MINER_FEE, next), "the change");
+      const net = flows(ctx, built.unsigned, clChangeRule(positionId, MINER_FEE, next), "the change");
       const what = change.action === "remove" ? `remove ${change.percent} % of` : `add ${change.amount} of side ${change.side} to`;
       return finish(ctx, { kind: "pool", summary: `${what} V3 position ${positionId.slice(0, 8)}`, unsigned: built.unsigned, net, spends: [boxId], ownInputs: true, extra: { newReserves: { x: next.x.toString(), y: next.y.toString() } } });
     },
@@ -1480,9 +1477,9 @@ export const ACTION_TOOLS: readonly ActionTool[] = [
       const positionId = positionIdOf(args);
       await ownPosition(ctx, positionId);
       if (args.ergopay === true) return viaErgoPay(ctx, "build_v3_close", { positionId });
-      const built = await ctx.remote.call("build_v3_close", { positionId, ...wallet(ctx.config), minerFee: Number(POSITION_MINER_FEE) });
+      const built = await ctx.remote.call("build_v3_close", { positionId, ...wallet(ctx.config), minerFee: Number(MINER_FEE) });
       const { boxId } = ownPositionBox(ctx, built?.unsigned, positionId);
-      const net = flows(ctx, built.unsigned, clWithdrawRule(positionId, POSITION_MINER_FEE), "the close");
+      const net = flows(ctx, built.unsigned, clWithdrawRule(positionId, MINER_FEE), "the close");
       // The key leaves to be burnt: it has no market price, everything it stood for comes back.
       return finish(ctx, { kind: "pool", summary: `close V3 position ${positionId.slice(0, 8)}`, unsigned: built.unsigned, net, spends: [boxId], ownInputs: true, unvalued: [positionId] });
     },

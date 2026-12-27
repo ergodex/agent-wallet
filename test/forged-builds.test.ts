@@ -88,7 +88,7 @@ function shortPaid(world: World, tree: string, sellsErg: boolean): void {
     return;
   }
   const sum = (rows: any[]) => rows.reduce((total: bigint, row: any) => total + BigInt(row.value), 0n);
-  const rest = sum(mine) - (sum(tx.inputs.filter((input: any) => input.ergoTree === tree)) - 2_000_000n + 1n);
+  const rest = sum(mine) - (sum(tx.inputs.filter((input: any) => input.ergoTree === tree)) - 1_000_000n + 1n);
   const big = mine.sort((a: any, b: any) => (BigInt(b.value) > BigInt(a.value) ? 1 : -1))[0];
   big.value = String(BigInt(big.value) - rest);
   tx.outputs.push({ value: String(1_000_000n + rest), ergoTree: ANYONE, creationHeight: 1_939_400, assets: [], additionalRegisters: {} });

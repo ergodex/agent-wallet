@@ -17,6 +17,7 @@ import { createWallet } from "../src/wallet/store.ts";
 import { decodePool } from "../src/shared/venues/amm-v2/decode.ts";
 import { addressTree, boxIdOf, type TxBox } from "../src/shared/sign-check-model.ts";
 import { fixturePath } from "./paths.ts";
+import { atMinFee } from "./fixtures/min-fee.ts";
 
 export const SIGUSD = "03faf2cb329f2e90d6d23b58d91bbb6c046aa143261cc21f52fbe2824bfcbf04";
 export const CRUX = "00b42b41cb438c41d0139aa8432eb5eeb70d5a02d3df891f880d5fe08670c365";
@@ -67,6 +68,7 @@ function rekey(tree: string, label: string): Fixture {
     input.boxId = boxIdOf(input) as string;
   }
   for (const output of f.unsigned.outputs) if (output.ergoTree === FIXTURE_WALLET) output.ergoTree = tree;
+  f.unsigned = atMinFee(f.unsigned, tree);
   return f;
 }
 

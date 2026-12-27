@@ -16,7 +16,7 @@ import { eip12Box, signWithKey } from "./key.ts";
 import { signingHeaders } from "./keysigner.ts";
 import { WalletError, withSecret, type Keystore, type WalletPolicy } from "./store.ts";
 
-export const SWEEP_FEE = 2_000_000n;
+export const SWEEP_FEE = 1_000_000n;
 /** A box with up to 100 tokens stays far under the 4 KB box limit. */
 const MAX_TOKENS = 100;
 

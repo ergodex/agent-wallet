@@ -2,6 +2,15 @@
 
 Releases that change what the wallet checks before a signature say so under **Checks**.
 
+## 0.6.6 (2026-12-27)
+
+- Every transaction pays the network 0.001 ERG, the least it takes: swaps, protected buys, V3 positions and
+  the sweep too (0.002 ERG before), and pool actions (0.0011 ERG before). Orders and cancels already did.
+
+**Checks**
+
+- A transaction that would pay the network more than that 0.001 ERG is not signed.
+
 ## 0.6.5 (2026-12-25)
 
 - `v3_collect`, `v3_adjust` and `v3_close` work with the wallet's own key. Before, the signer also ran the

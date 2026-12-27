@@ -16,7 +16,8 @@ import { assertSameTx, nodeSign, signRequest } from "../src/signer.ts";
 import { base58Encode, blake2b } from "../src/shared/hash.ts";
 import { boxBytesOf, boxIdOf, ERG_ID, type TxBox } from "../src/shared/sign-check-model.ts";
 import { collLongs } from "../src/shared/sign-check-ops.ts";
-import { atOrderFee } from "./fixtures/order-fee.ts";
+import { MINER_FEE_TREE } from "../src/shared/sign-check-ops.ts";
+import { atMinFee } from "./fixtures/min-fee.ts";
 import { fixturePath } from "./paths.ts";
 
 interface Fixture {
@@ -34,7 +35,7 @@ const fixture = (label: string) => {
   const f = structuredClone(FIXTURES.find((item) => item.label === label) as Fixture);
   const box = f.unsigned.outputs[0];
   if (box.ergoTree.startsWith("10020e24")) (box.assets as { tokenId: string }[])[0].tokenId = f.unsigned.inputs[0].boxId as string;
-  if (/^(Limit|DCA|Stop|OCO)/.test(label)) f.unsigned = atOrderFee(f.unsigned, WALLET_TREE);
+  f.unsigned = atMinFee(f.unsigned, WALLET_TREE);
   return f;
 };
 
@@ -221,9 +222,9 @@ test("swap, dry run: built, checked against the request and the limits, nothing 
   assert.equal(answer.isError, false, answer.text);
   assert.equal(answer.json.status, "dry-run");
   assert.equal(answer.json.signed, false);
-  assert.equal(answer.json.valueErg, "1.002");
+  assert.equal(answer.json.valueErg, "1.001");
   assert.deepEqual(calls.remote.map((call) => call.name), ["build_swap"]);
-  assert.deepEqual(calls.remote[0].args, { sell: ERG_ID, buy: SIGUSD, amount: "1000000000", slippageBps: 50, address: OWNER, minerFee: 2_000_000 });
+  assert.deepEqual(calls.remote[0].args, { sell: ERG_ID, buy: SIGUSD, amount: "1000000000", slippageBps: 50, address: OWNER, minerFee: 1_000_000 });
   assert.equal(calls.signed.length, 0);
   assert.deepEqual(ctx.ledger.spent(), { erg: 0n, count: 0 });
 });
@@ -237,7 +238,7 @@ test("swap, live with the node signer: checked, counted, signed, and the signed 
   assert.equal(answer.json.txId, "d".repeat(64));
   assert.deepEqual(calls.signed, [f.unsigned]);
   assert.deepEqual(calls.remote[1], { name: "submit_signed_tx", args: { tx: signedText } });
-  assert.deepEqual(ctx.ledger.day().map((row) => [row.kind, row.erg, row.txId]), [["swap", "1002000000", "d".repeat(64)]]);
+  assert.deepEqual(ctx.ledger.day().map((row) => [row.kind, row.erg, row.txId]), [["swap", "1001000000", "d".repeat(64)]]);
 });
 
 test("swap: a signer that fails leaves the day uncounted; nothing is sent", async () => {
@@ -281,9 +282,9 @@ test("the owner's limits stop a swap before any signature: per transaction, per 
   assert.match(early.text, /1 ERG out of the wallet before fees; the owner's limit is 0\.5 ERG per transaction/);
   assert.equal(early.built, 0);
   const perTx = await attempt({ ERGODEX_AGENT_MAX_ERG_PER_TX: "1", ERGODEX_AGENT_MAX_ERG_PER_DAY: "2" });
-  assert.match(perTx.text, /1\.002 ERG out of the wallet; the owner's limit is 1 ERG per transaction/);
+  assert.match(perTx.text, /1\.001 ERG out of the wallet; the owner's limit is 1 ERG per transaction/);
   const perDay = await attempt({ ERGODEX_AGENT_MAX_ERG_PER_TX: "2", ERGODEX_AGENT_MAX_ERG_PER_DAY: "2" }, swap, swapAnswer(f), (ctx) => void ctx.ledger.reserve("swap", 1_500_000_000n));
-  assert.match(perDay.text, /last 24 hours come to 2\.502 ERG; the owner's limit is 2 ERG/);
+  assert.match(perDay.text, /last 24 hours come to 2\.501 ERG; the owner's limit is 2 ERG/);
   const count = await attempt({ ERGODEX_AGENT_MAX_TX_PER_DAY: "1" }, swap, swapAnswer(f), (ctx) => void ctx.ledger.reserve("swap", 1n));
   assert.match(count.text, /limit of 1 transactions per 24 hours/);
   const token = await attempt({}, { sell: "ERG", buy: UNLISTED, amount: "1000000000" });
@@ -569,28 +570,30 @@ test("the emergency stop refuses every action while its file exists", async () =
 
 test("every real swap build pays only the wallet, the fee and its own venues; a stranger's output stops it", () => {
   const own = new Set([WALLET_TREE]);
-  const routes = FIXTURES.filter((f) => (f.kind === "route" || f.kind === "pool") && !f.label.includes("Send to"));
+  const routes = FIXTURES.filter((f) => (f.kind === "route" || f.kind === "pool") && !f.label.includes("Send to")).map((f) => ({ ...f, unsigned: atMinFee(f.unsigned, WALLET_TREE) }));
   assert.ok(routes.length >= 14);
-  for (const f of routes) assert.equal(swapOutputsRefusal(f.unsigned, own, 2_000_000n, false, new Set()), null, f.label);
+  for (const f of routes) assert.equal(swapOutputsRefusal(f.unsigned, own, 1_000_000n, false, new Set()), null, f.label);
 
   const f = fixture("ERG to CRUX 4 ERG");
   const extra = structuredClone(f.unsigned);
   extra.outputs.push({ value: "1000000", ergoTree: `0008cd03${"77".repeat(32)}`, creationHeight: 1, assets: [], additionalRegisters: {} });
-  assert.match(String(swapOutputsRefusal(extra, own, 2_000_000n, false, new Set())), /neither the wallet nor a venue/);
+  assert.match(String(swapOutputsRefusal(extra, own, 1_000_000n, false, new Set())), /neither the wallet nor a venue/);
   // A fee output above the fee set, or a second one.
-  assert.match(String(swapOutputsRefusal(f.unsigned, own, 1_000_000n, false, new Set())), /network fee is higher than set/);
+  const dear = structuredClone(f.unsigned);
+  (dear.outputs.find((box) => box.ergoTree === MINER_FEE_TREE) as TxBox).value = "1000001";
+  assert.match(String(swapOutputsRefusal(dear, own, 1_000_000n, false, new Set())), /network fee is higher than set/);
   // The owner's pool list: this route spends pools that are not on it.
-  assert.match(String(swapOutputsRefusal(f.unsigned, own, 2_000_000n, false, new Set(["f".repeat(64)]))), /not on the owner's list/);
+  assert.match(String(swapOutputsRefusal(f.unsigned, own, 1_000_000n, false, new Set(["f".repeat(64)]))), /not on the owner's list/);
   const single = fixture("ERG to SigUSD 1 ERG");
   const pool = single.unsigned.inputs.find((box) => box.ergoTree !== WALLET_TREE) as TxBox;
-  assert.equal(swapOutputsRefusal(single.unsigned, own, 2_000_000n, false, new Set([(pool.assets as { tokenId: string }[])[0].tokenId])), null);
+  assert.equal(swapOutputsRefusal(single.unsigned, own, 1_000_000n, false, new Set([(pool.assets as { tokenId: string }[])[0].tokenId])), null);
 });
 
 test("the preview is written from the transaction: what leaves and what arrives, raw and in whole units", async () => {
   const f = fixture("ERG to SigUSD 1 ERG");
   const { ctx } = context({}, { build_swap: swapAnswer(f) });
   const answer = await run(ctx, "swap", { sell: "ERG", buy: SIGUSD, amount: "1000000000" });
-  assert.deepEqual(answer.json.preview.walletGives, [{ asset: "ERG", raw: "1002000000", amount: "1.002", decimals: 9 }]);
+  assert.deepEqual(answer.json.preview.walletGives, [{ asset: "ERG", raw: "1001000000", amount: "1.001", decimals: 9 }]);
   assert.equal(answer.json.preview.walletGets.length, 1);
   assert.equal(answer.json.preview.walletGets[0].asset, SIGUSD);
   assert.equal(answer.json.preview.walletGets[0].decimals, 2);
@@ -608,7 +611,7 @@ interface OpsFixture {
 const OPS: OpsFixture[] = JSON.parse(readFileSync(fixturePath("ops-builds.json"), "utf8"));
 const ops = (name: string) => {
   const f = structuredClone(OPS.find((item) => item.name === name) as OpsFixture);
-  if (name.startsWith("cancel")) f.unsigned = atOrderFee(f.unsigned, WALLET_TREE);
+  f.unsigned = atMinFee(f.unsigned, WALLET_TREE);
   return f;
 };
 const CRUX = "00b42b41cb438c41d0139aa8432eb5eeb70d5a02d3df891f880d5fe08670c365";
@@ -781,7 +784,7 @@ test("v3_collect: the fees of the wallet's own position, checked on the position
   assert.deepEqual(answer.json.preview.walletGets.map((row: { asset: string; raw: string }) => [row.asset, row.raw]).sort(), [[TOKEN_B, "21"], [UNLISTED, "1"]].sort());
   assert.equal(made.calls.remote.some((call) => call.name === "get_quote"), false);
   const build = made.calls.remote.find((call) => call.name === "build_v3_collect");
-  assert.deepEqual(build?.args, { positionId, address: OWNER, minerFee: 2_000_000 });
+  assert.deepEqual(build?.args, { positionId, address: OWNER, minerFee: 1_000_000 });
   // A build that closes the position instead.
   const other = context(T2T_ALLOWED, { ...answers, build_v3_collect: { unsigned: ops("cl-close-t2t").unsigned } });
   assert.match((await run(other.ctx, "v3_collect", { positionId })).text, /nothing was signed: the transaction does not match the fee collection/);
@@ -808,7 +811,7 @@ test("v3_adjust: the new reserves are computed here, from the position box the t
   assert.equal(answer.isError, false, answer.text);
   assert.equal(answer.json.status, "dry-run");
   assert.deepEqual(answer.json.newReserves, { x: "5407", y: "8837" });
-  assert.deepEqual(out.calls.remote.find((call) => call.name === "build_v3_adjust")?.args, { positionId, removePercent: 10, address: OWNER, minerFee: 2_000_000 });
+  assert.deepEqual(out.calls.remote.find((call) => call.name === "build_v3_adjust")?.args, { positionId, removePercent: 10, address: OWNER, minerFee: 1_000_000 });
   assert.equal(out.calls.remote.some((call) => call.name === "get_quote"), false, "a removal only brings back");
   // The same build for another share: it changes the position otherwise than asked.
   assert.match((await run(out.ctx, "v3_adjust", { positionId, removePercent: 20 })).text, /does not match the change \(it changes the position otherwise than shown\)/);
@@ -975,9 +978,9 @@ test("told: a dry run says what it would move; a live swap says what was signed 
   assert.ok(first.type === "action");
   assert.equal(first.outcome, "dry-run");
   assert.equal(first.mode, "dry-run");
-  assert.deepEqual(first.gives, [{ asset: "ERG", raw: "1002000000", decimals: 9 }]);
+  assert.deepEqual(first.gives, [{ asset: "ERG", raw: "1001000000", decimals: 9 }]);
   assert.equal(first.gets?.[0].asset, SIGUSD);
-  assert.equal(first.valueErg, "1002000000");
+  assert.equal(first.valueErg, "1001000000");
   assert.deepEqual(first.day, { erg: "0", tx: 0 });
 
   const txId = "d".repeat(64);
@@ -986,9 +989,9 @@ test("told: a dry run says what it would move; a live swap says what was signed 
   const sent = live.events[0];
   assert.ok(sent.type === "action");
   assert.equal(sent.outcome, "sent");
-  assert.deepEqual(sent.txs.map((tx) => [tx.txId, tx.sent, tx.via, tx.kind, tx.valueErg]), [[txId, true, "ergodex", "swap", "1002000000"]]);
-  assert.deepEqual(sent.txs[0].gives, [{ asset: "ERG", raw: "1002000000", decimals: 9 }]);
-  assert.deepEqual(sent.day, { erg: "1002000000", tx: 1 });
+  assert.deepEqual(sent.txs.map((tx) => [tx.txId, tx.sent, tx.via, tx.kind, tx.valueErg]), [[txId, true, "ergodex", "swap", "1001000000"]]);
+  assert.deepEqual(sent.txs[0].gives, [{ asset: "ERG", raw: "1001000000", decimals: 9 }]);
+  assert.deepEqual(sent.day, { erg: "1001000000", tx: 1 });
   assert.equal(sent.gives, undefined, "the signed transaction's own rows say it");
 });
 
@@ -1287,6 +1290,7 @@ test("stop_order: the stop is the price asked, the floor is the stop less the sl
 
 /** A live build of the endpoint (2 ERG into RSN with an OCO), its wallet replaced by the synthetic one. */
 const BUY: { args: Record<string, unknown>; built: any } = JSON.parse(readFileSync(fixturePath("protected-buy.json"), "utf8"));
+BUY.built.unsigned = atMinFee(BUY.built.unsigned, WALLET_TREE);
 const BUY_OPEN = { ERGODEX_AGENT_MAX_SLIPPAGE_BPS: "500" };
 const protectedBuy = async (change: (built: any) => void = () => {}, more: Record<string, string> = {}, args: Record<string, unknown> = {}) => {
   const built = structuredClone(BUY.built);
